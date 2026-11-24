@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import { wireSchemas } from './wire.js';
-import type { Config } from './config.js';
+import { DEFAULT_API_URL, type Config } from './config.js';
 import { normalizeTag, normalizeTags } from './tagging.js';
 import { parseNoteLabel } from './core/note-label.js';
 import { isUuidShapeAnyCase } from './uuid.js';
@@ -217,6 +217,7 @@ export function formatOpenTasks(result: OpenTasksResult, today: string): string 
 
 const API_ERROR_KINDS = [
   'unsupported_action',
+  'ai_configuration_missing',
   'key_access',
   'inbox_rate_limited',
   'inbox_access_off',
@@ -235,6 +236,25 @@ const API_ERROR_KINDS = [
   'rate_limited',
 ] as const;
 export type ApiErrorKind = (typeof API_ERROR_KINDS)[number];
+
+/**
+ * The text for `mcp-api`'s `ai_configuration_missing` 503
+ * (`supabase/functions/_shared/ai-configuration.ts#aiConfigurationError`), whose
+ * `missing` lists the unset secret names. Only secret-name-shaped strings are
+ * echoed, since the body comes from whatever endpoint the key is paired with.
+ */
+function aiConfigurationMissingMessage(missing: unknown): string {
+  const names = Array.isArray(missing)
+    ? missing.filter(
+        (name): name is string => typeof name === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(name),
+      )
+    : [];
+  return (
+    `This Kinjot deployment's AI provider keys are not set${names.length > 0 ? ` (missing: ${names.join(', ')})` : ''}, ` +
+    "so Recall is unavailable. On a self-hosted deployment, the operator adds them in the Supabase project's " +
+    'Dashboard → Edge Functions → Secrets.'
+  );
+}
 
 export class ApiError extends Error {
   constructor(
@@ -527,6 +547,7 @@ export class NotesApi {
       const body = (await response.json().catch(() => null)) as {
         error?: string;
         code?: string;
+        missing?: unknown;
       } | null;
       if (signal.aborted) throw timeoutError();
       if (!response.ok) {
@@ -537,7 +558,17 @@ export class NotesApi {
         if (response.status === 401) {
           throw new ApiError(
             401,
-            'API key was rejected — it may have been revoked. Create a new one in Settings → Agent connections.',
+            'API key was rejected — it may have been revoked. Create a new one in Settings → Agent connections.' +
+              (this.config.apiUrl === DEFAULT_API_URL
+                ? ' If this key is from a self-hosted Kinjot, run `npx kinjot init-selfhost` instead.'
+                : ''),
+            knownKind,
+          );
+        }
+        if (knownKind === 'ai_configuration_missing') {
+          throw new ApiError(
+            response.status,
+            aiConfigurationMissingMessage(body?.missing),
             knownKind,
           );
         }

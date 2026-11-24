@@ -401,7 +401,8 @@ export function buildServer(
         'even when they share no keywords with it. Use when the user asks to find or check ' +
         'their jots and either find_jots came up empty or you only know the problem, not the ' +
         'words the note would contain (e.g. an error being debugged). Returns up to 8 ' +
-        'candidates with a similarity score. Requires the Pro plan. ' +
+        'candidates with a similarity score. Requires Pro on kinjot.com; on a self-hosted ' +
+        "deployment, the operator's AI provider keys. " +
         AUTOSAVE_DISCOVERY,
       inputSchema: {
         query: z.string().min(1).describe('What you are looking for, phrased naturally'),

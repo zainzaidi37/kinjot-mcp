@@ -154,7 +154,8 @@ const EXPECTED_DESCRIPTIONS: Record<
       'even when they share no keywords with it. Use when the user asks to find or check ' +
       'their jots and either find_jots came up empty or you only know the problem, not the ' +
       'words the note would contain (e.g. an error being debugged). Returns up to 8 ' +
-      'candidates with a similarity score. Requires the Pro plan. ' +
+      'candidates with a similarity score. Requires Pro on kinjot.com; on a self-hosted ' +
+      "deployment, the operator's AI provider keys. " +
       'Notes tagged autosave are left out; get_jot still reads one when the user gives its label.',
     fields: { query: 'What you are looking for, phrased naturally' },
   },

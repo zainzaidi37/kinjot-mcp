@@ -22,6 +22,58 @@ export function normalizeDefaultApiUrl(url: string): string {
 
 export { API_KEY_PATTERN };
 
+const MCP_API_PATH = '/functions/v1/mcp-api';
+
+/**
+ * A Supabase project ref, or an http(s) URL without credentials (a bare origin
+ * gains the `mcp-api` path), as the URL a key is sent to. Anything else throws.
+ */
+function selfHostApiUrl(project: string): string {
+  const value = project.trim();
+  if (/^[a-z0-9]{20}$/.test(value)) {
+    return `https://${value}.supabase.co${MCP_API_PATH}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('enter a Supabase project ref or an http(s) project URL');
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
+    throw new Error('enter an http(s) project URL without embedded credentials');
+  }
+  if (url.pathname === '' || url.pathname === '/') url.pathname = MCP_API_PATH;
+  return url.toString();
+}
+
+/**
+ * Canonical form: what `kinjot init-selfhost`, and `kinjot init` and `kinjot key`
+ * with `--api-url`, check and save; what `resolveConfig` compares a
+ * `KINJOT_API_URL` and a saved URL in; and what an environment key is sent to.
+ * A ref, a bare origin, an uppercase host or `:443` all name one endpoint. A
+ * stored key is still sent to its URL exactly as saved (`resolveConfig`).
+ */
+export function canonicalApiUrl(value: string): string {
+  return normalizeDefaultApiUrl(selfHostApiUrl(value));
+}
+
+/**
+ * `canonicalApiUrl` for a value the user supplied as `source` (`KINJOT_API_URL`
+ * or `--api-url`); a malformed value refuses, naming `source`, and never falls
+ * back to `DEFAULT_API_URL`.
+ */
+export function canonicalApiUrlFrom(source: string, raw: string): string {
+  try {
+    return canonicalApiUrl(raw);
+  } catch (error) {
+    throw new Error(
+      `${source} (${raw}) is not a Supabase project ref or an http(s) URL without ` +
+        `credentials (${(error as Error).message}), so nothing was sent.`,
+      { cause: error },
+    );
+  }
+}
+
 export interface Config {
   apiUrl: string;
   apiKey: string;
@@ -52,7 +104,13 @@ export function resolveConfig(
           'It overrides any stored key, so the stored key (if any) will not be used until this is fixed or unset.',
       );
     }
-    return { apiUrl: normalizeDefaultApiUrl(explicitApiUrl ?? DEFAULT_API_URL), apiKey: envKey };
+    return {
+      apiUrl:
+        explicitApiUrl === undefined
+          ? DEFAULT_API_URL
+          : canonicalApiUrlFrom('KINJOT_API_URL', explicitApiUrl),
+      apiKey: envKey,
+    };
   }
 
   const loaded = loadStored();
@@ -72,8 +130,20 @@ export function resolveConfig(
   // a later hosted key to the self-host operator. A version-1 key beside a
   // custom URL (a BYO key saved before version 2 existed) looks the same as
   // that state, so it is refused too.
+  // Both sides are compared in canonical form, but the key still goes to the
+  // URL exactly as saved; a saved URL `canonicalApiUrl` refuses compares as itself.
   const storedApiUrl = normalizeDefaultApiUrl(stored.apiUrl ?? DEFAULT_API_URL);
-  if (explicitApiUrl !== undefined && normalizeDefaultApiUrl(explicitApiUrl) !== storedApiUrl) {
+  let comparableStoredUrl = storedApiUrl;
+  try {
+    comparableStoredUrl = canonicalApiUrl(storedApiUrl);
+  } catch {
+    // Compared verbatim: a canonical env value is always an http(s) URL without
+    // credentials, so it never equals a saved value `canonicalApiUrl` refuses.
+  }
+  if (
+    explicitApiUrl !== undefined &&
+    canonicalApiUrlFrom('KINJOT_API_URL', explicitApiUrl) !== comparableStoredUrl
+  ) {
     throw new Error(
       `KINJOT_API_URL (${explicitApiUrl}) differs from the endpoint saved with the key in ` +
         `${configFilePath(configDir(env))} (${storedApiUrl}). A saved key is only ever sent to ` +

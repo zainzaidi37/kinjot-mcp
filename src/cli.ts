@@ -15,6 +15,8 @@ import { LocalUnavailableError, resolveBackend } from './backend.js';
 import {
   API_KEY_PATTERN,
   DEFAULT_API_URL,
+  canonicalApiUrl,
+  canonicalApiUrlFrom,
   normalizeDefaultApiUrl,
   resolveConfig,
 } from './config.js';
@@ -50,13 +52,15 @@ export const VERSION: string = (
 export const HELP = `Kinjot — jot and find notes from the terminal
 
 For terminal use anywhere: npm i -g kinjot, then kinjot key
+(on a self-hosted Kinjot: kinjot init-selfhost instead of kinjot key)
 Installed, every command also answers to the short name kj (kj search <query>).
 
 Usage:
   kinjot add <title> [--body <text>] [--tags a,b] [--folder <name>] [--id <uuid>]
                                  (body is read from stdin when piped)
   kinjot search <query>
-  kinjot recall <query>          semantic search by meaning (Pro plan)
+  kinjot recall <query>          semantic search by meaning (Pro on kinjot.com;
+                                 self-hosted: the operator's AI provider keys)
   kinjot get <label|id-prefix|uuid> [--json]
   kinjot append <label|id-prefix|uuid> [--text <text>] [--no-snapshot]
                                  (text is read from stdin when piped)
@@ -75,7 +79,7 @@ Usage:
   kinjot                         run the MCP server on stdio (for MCP configs)
   kinjot init --key kj_live_... [--api-url <url>]
                                  validate a key and print the MCP config block
-  kinjot init-selfhost [--api-url <url>] [--key kj_live_...]
+  kinjot init-selfhost [--api-url <ref|url>] [--key kj_live_...]
                                  connect to your own Supabase project
   kinjot key [--api-url <url>]
                                  store your API key for this machine (input hidden)
@@ -107,7 +111,8 @@ and Inbox live in the app.
 Exit codes: 0 done; 1 ambiguous request failure (network, timeout, 5xx, 401, 429,
 a repeated --id: note_id_conflict);
 2 usage or definite Inbox refusal; 3 note or Inbox item not found;
-4 unavailable for this library, old backend, or key access; 5 append done but a history copy was
+4 unavailable for this library (including recall on a deployment with no AI provider keys:
+ai_configuration_missing), old backend, or key access; 5 append done but a history copy was
 kept despite --no-snapshot.
 `;
 
@@ -171,8 +176,9 @@ function selectedApiUrl(flags: ReadonlyMap<string, string>, env: NodeJS.ProcessE
 }
 
 /**
- * The endpoint `kinjot key` and `kinjot init` send a pasted key to: `--api-url`,
- * or `DEFAULT_API_URL`. A `KINJOT_API_URL` left in the shell by a self-host
+ * The endpoint `kinjot key` and `kinjot init` send a pasted key to: `--api-url`
+ * in `canonicalApiUrl` form (the URL the printed or saved config later resolves
+ * to), or `DEFAULT_API_URL`. A `KINJOT_API_URL` left in the shell by a self-host
  * setup must not choose it, or a hosted key would be sent to that operator and
  * saved as a pair with its endpoint, which `resolveConfig` then accepts (#1883).
  * So a non-default one without `--api-url` is refused before any request.
@@ -182,7 +188,7 @@ function pastedKeyApiUrl(
   flags: ReadonlyMap<string, string>,
   env: NodeJS.ProcessEnv,
 ): string {
-  if (flags.has('api-url')) return selectedApiUrl(flags, env);
+  if (flags.has('api-url')) return canonicalApiUrlFrom('--api-url', selectedApiUrl(flags, env));
   const envApiUrl = env.KINJOT_API_URL?.trim() || undefined;
   if (envApiUrl !== undefined && normalizeDefaultApiUrl(envApiUrl) !== DEFAULT_API_URL) {
     throw new Error(
@@ -194,26 +200,6 @@ function pastedKeyApiUrl(
     );
   }
   return DEFAULT_API_URL;
-}
-
-const MCP_API_PATH = '/functions/v1/mcp-api';
-
-export function selfHostApiUrl(project: string): string {
-  const value = project.trim();
-  if (/^[a-z0-9]{20}$/.test(value)) {
-    return `https://${value}.supabase.co${MCP_API_PATH}`;
-  }
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error('enter a Supabase project ref or an http(s) project URL');
-  }
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
-    throw new Error('enter an http(s) project URL without embedded credentials');
-  }
-  if (url.pathname === '' || url.pathname === '/') url.pathname = MCP_API_PATH;
-  return url.toString();
 }
 
 function rejectUnknownFlags(flags: ReadonlyMap<string, string>, allowed: readonly string[]): void {
@@ -512,7 +498,12 @@ export async function runInitSelfHost(deps: RunSelfHostDeps = {}): Promise<void>
 
   let apiUrl: string;
   if (flags.has('api-url') || env.KINJOT_API_URL?.trim()) {
-    apiUrl = selectedApiUrl(flags, env);
+    // The same ref-or-URL check as the prompted answer, so a bare project ref
+    // or a malformed value never reaches `fetch` verbatim.
+    apiUrl = canonicalApiUrlFrom(
+      flags.has('api-url') ? '--api-url' : 'KINJOT_API_URL',
+      selectedApiUrl(flags, env),
+    );
   } else {
     const project = deps.readProject
       ? await deps.readProject()
@@ -520,7 +511,7 @@ export async function runInitSelfHost(deps: RunSelfHostDeps = {}): Promise<void>
         ? (ttyAnswers?.project ?? '')
         : (piped?.shift() ?? '');
     if (project.trim() === '') throw new Error('a Supabase project ref or URL is required');
-    apiUrl = selfHostApiUrl(project);
+    apiUrl = canonicalApiUrl(project);
   }
 
   const key =
@@ -793,7 +784,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         return;
       case 'init-selfhost':
         if (positional.length)
-          throw new UsageError('usage: kinjot init-selfhost [--api-url <url>] [--key <key>]');
+          throw new UsageError('usage: kinjot init-selfhost [--api-url <ref|url>] [--key <key>]');
         await runInitSelfHost({ flags });
         return;
       case 'key':
@@ -1161,13 +1152,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       error instanceof UsageError
         ? 2
         : error instanceof ApiError &&
+            error.kind !== 'ai_configuration_missing' &&
             (error.status === 401 ||
               error.status === 429 ||
               (error.status >= 500 && error.status <= 599))
           ? 1
           : error instanceof LocalUnavailableError ||
               (error instanceof ApiError &&
-                (error.kind === 'unsupported_action' || error.kind === 'key_access'))
+                (error.kind === 'unsupported_action' ||
+                  error.kind === 'key_access' ||
+                  error.kind === 'ai_configuration_missing'))
             ? 4
             : error instanceof ApiError && error.kind === 'inbox_item_not_found'
               ? 3

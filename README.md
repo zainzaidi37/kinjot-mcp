@@ -44,7 +44,7 @@ tagged and searchable.
 | ------------------ | ------------------------------------------------------------------------ |
 | `jot`              | Save a note                                                              |
 | `find_jots`        | Search your notes by keyword                                             |
-| `recall_jots`      | Search your notes by meaning (Pro)                                       |
+| `recall_jots`      | Search your notes by meaning (Pro; self-hosted: the operator's AI keys)  |
 | `get_jot`          | Read one note in full                                                    |
 | `edit_jot`         | Replace one exact passage in a note, or change its title, tags or folder |
 | `append_to_jot`    | Add a paragraph to the end of a note                                     |
@@ -82,7 +82,7 @@ name `kj`, so `kj search "worker environment"` works too. Through `npx`, type
 ```bash
 kinjot add "Useful fix" --body "Restart the worker after changing its environment."
 kinjot search "worker environment"
-kinjot recall "why deployments use stale configuration"   # Pro
+kinjot recall "why deployments use stale configuration"   # Pro, or a self-hosted deployment with AI keys
 kinjot get A10              # a label, an 8-character ID prefix, or a full ID
 kinjot append A10 --text "An update to this jot."
 kinjot upload-image shot.png --alt "Screenshot of the result"
@@ -122,14 +122,14 @@ The MCP tool always asks the server.
 
 CLI exit codes:
 
-| Code | Meaning                                                                            |
-| ---- | ---------------------------------------------------------------------------------- |
-| 0    | Done.                                                                              |
-| 1    | Ambiguous request failure, including network, timeout, 5xx, 401 or 429.            |
-| 2    | Usage error or definite Inbox refusal, including access off or ambiguous ID.       |
-| 3    | The note or Inbox item was definitely not found.                                   |
-| 4    | The operation is unavailable for this library or backend, or the key lacks access. |
-| 5    | The append succeeded, but the backend kept a history copy despite `--no-snapshot`. |
+| Code | Meaning                                                                                                  |
+| ---- | -------------------------------------------------------------------------------------------------------- |
+| 0    | Done.                                                                                                    |
+| 1    | Ambiguous request failure, including network, timeout, 5xx, 401 or 429.                                  |
+| 2    | Usage error or definite Inbox refusal, including access off or ambiguous ID.                             |
+| 3    | The note or Inbox item was definitely not found.                                                         |
+| 4    | Unavailable for this library or backend (also recall with no AI provider keys), or the key lacks access. |
+| 5    | The append succeeded, but the backend kept a history copy despite `--no-snapshot`.                       |
 
 Without a global install, put `npx` in front of any command, for example
 `npx kinjot recent`. `npx kinjot key` saves the key the same way.
@@ -199,9 +199,11 @@ a path is used as given. Setup stops before sending the key if the project is
 empty or invalid. Once the key checks out, the endpoint is saved with the key
 and the client setup is printed.
 
-For scripts or a custom API path, pass the endpoint yourself, and the printed
-configs keep the endpoint you chose. `init` and `key` take a custom endpoint
-only from `--api-url`: with `KINJOT_API_URL` set to another endpoint and no
+For scripts or a custom API path, pass the endpoint yourself: `--api-url` on
+`init-selfhost`, `init` and `key` takes the same ref or URL as the prompt (a
+ref or a bare origin becomes `…/functions/v1/mcp-api`), and the key is checked
+against, saved with and printed as that resolved URL. `init` and `key` take a custom endpoint only from
+`--api-url`: with `KINJOT_API_URL` set to another endpoint and no
 flag, they refuse before sending the key anywhere. With a custom `--api-url`,
 `init` takes the key only from `--key`, and refuses rather than send a
 `KINJOT_API_KEY` left in your shell.
@@ -244,6 +246,9 @@ kinjot where          # show where jots go, and why
     without `--api-url`). When this is set and names a different endpoint, the
     saved key is refused, not redirected.
   - `KINJOT_API_KEY` uses this or the hosted default, never a saved endpoint.
+  - It takes a project ref or a URL, resolved as `--api-url` is (a bare
+    origin gains `/functions/v1/mcp-api`); a malformed value refuses and sends
+    nothing.
   - `init-selfhost` reads it as your project's endpoint. `kinjot key` and
     `kinjot init` never send a key to it: set to anything but the hosted
     default without `--api-url`, they refuse and send nothing.
