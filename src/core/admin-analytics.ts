@@ -11,7 +11,7 @@ import { z } from 'zod';
  *
  * Four independent sources answer one request: Postgres (product), Lemon
  * Squeezy (revenue), Cloudflare Web Analytics (traffic) and Maileroo (email). Only `product` is
- * guaranteed — it is computed by `public.admin_analytics_product(p_days, p_day_to)`,
+ * guaranteed — it is computed by `public.admin_analytics_overview`,
  * whose jsonb this schema mirrors verbatim so the Edge Function passes it
  * through after validating it. The three provider sections are discriminated
  * unions on `status`, because a provider that is not configured, or that is
@@ -50,16 +50,20 @@ export type AdminAnalyticsDaySeries = z.infer<typeof AdminAnalyticsDaySeriesSche
 
 /**
  * How many UTC days the dashboard asks for, ending today inclusive. The UI
- * offers 7/30/90; the function accepts the whole 1..365 band so a URL or a
- * future control is not a protocol change. The upper bound is what stops a
- * caller turning one admin request into a year-long provider sweep.
+ * offers `ADMIN_RANGE_DAYS`; the function accepts the whole 1..365 band so a URL or a
+ * future control is not a protocol change. The range does not bound the
+ * provider reads: `_shared/bounded-http.ts` caps each request, and Traffic
+ * covers at most `TRAFFIC_WINDOW_DAYS`.
  */
 export const AdminAnalyticsRequestSchema = z.object({
   days: z.number().int().min(1).max(365),
 });
 export type AdminAnalyticsRequest = z.infer<typeof AdminAnalyticsRequestSchema>;
 
+const usageCount = z.object({ in_range: count, previous: count, accounts: count });
+
 export const AdminAnalyticsProductSchema = z.object({
+  internal: z.object({ accounts: count, excluded: z.boolean() }),
   users: z.object({
     total: count,
     confirmed: count,
@@ -85,14 +89,16 @@ export const AdminAnalyticsProductSchema = z.object({
     presence_source: z.enum(['audit_log', 'sessions']),
     wau: count,
     mau: count,
+    in_range: count,
+    acted_in_range: count,
   }),
   notes: z.object({
     live: count,
     trashed: count,
     created_in_range: count,
     by_day: z.array(z.object({ date: isoDate, web: count, mcp: count, cli: count, vscode: count })),
-    /** `percentile_cont`, so genuinely fractional — not a count. */
-    per_user: z.object({ p50: z.number().nonnegative(), p90: z.number().nonnegative() }),
+    /** `percentile_cont` can yield fractional percentiles. */
+    per_user: z.object({ n: count, p50: z.number().nonnegative(), p90: z.number().nonnegative() }),
   }),
   plans: z.object({ free: count, pro: count }),
   recall: z.object({
@@ -113,6 +119,7 @@ export const AdminAnalyticsProductSchema = z.object({
     keys_used_7d: count,
     keys_used_30d: count,
     users_with_key: count,
+    keys_by_access: z.object({ read: count, read_create: count, full: count }),
   }),
   /** All-time, monotonically narrowing: each step is a subset of the one before it. */
   funnel: z.object({
@@ -138,6 +145,47 @@ export const AdminAnalyticsProductSchema = z.object({
       }),
     )
     .max(8),
+  previous: z.object({
+    from: isoDate,
+    to: isoDate,
+    signups: count,
+    notes_created: count,
+    recalls: count,
+    tidy_runs: count,
+    ai_cost_usd_micros: count,
+  }),
+  ai_cost: z.object({
+    since: isoDate.nullable(),
+    total_usd_micros: count,
+    by_day: z.array(z.object({ date: isoDate, usd_micros: count })),
+    by_feature: z.array(
+      z.object({
+        /**
+         * `ai_cost_daily.feature`, displayed as it is. A string and not a copy
+         * of that column's check constraint: a feature added there would
+         * otherwise fail this whole payload on its first cost row.
+         */
+        feature: z.string().min(1).max(64),
+        calls: count,
+        usd_micros: count,
+        previous_usd_micros: count,
+      }),
+    ),
+  }),
+  usage: z.object({
+    agent_captures: usageCount,
+    agent_edits: usageCount,
+    agent_appends: usageCount,
+    inbox_messages: usageCount,
+    reminders: usageCount,
+  }),
+  health: z.object({
+    embedding_pending: count,
+    embedding_abandoned: count,
+    embedding_oldest_pending_at: z.string().datetime({ offset: true }).nullable(),
+    tidy_running_over_1h: count,
+    safety_declines_in_range: count,
+  }),
 });
 export type AdminAnalyticsProduct = z.infer<typeof AdminAnalyticsProductSchema>;
 
@@ -185,34 +233,39 @@ export const AdminAnalyticsRevenueSchema = z.discriminatedUnion('status', [
     revenue_in_range_cents: cents,
     refunded_in_range_cents: cents,
     invoices_paid_in_range: count,
+    previous: z.object({
+      new: count,
+      churned: count,
+      revenue_cents: cents,
+      refunded_cents: cents,
+      invoices_paid: count,
+    }),
   }),
 ]);
 export type AdminAnalyticsRevenue = z.infer<typeof AdminAnalyticsRevenueSchema>;
 
 export const TRAFFIC_PRODUCTION_HOSTS = ['kinjot.com', 'blog.kinjot.com'] as const;
 
+const trafficHost = z.object({ host: z.string(), page_views: count, visits: count });
+
 export const AdminAnalyticsTrafficSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('unconfigured') }),
   z.object({ status: z.literal('error'), error: z.string() }),
   z.object({
     status: z.literal('ok'),
-    /**
-     * The range that was requested, echoed back. It is NOT narrowed to the
-     * days that had traffic: Web Analytics retention is plan-dependent, and
-     * an empty day is indistinguishable from an aged-out one, so the section
-     * returns the full window and the page carries a footnote saying that
-     * days before the retention window are empty rather than zero.
-     */
+    /** Requested bounds, even when Cloudflare covers only the last 90 days. */
     from: isoDate,
     to: isoDate,
+    covered_from: isoDate,
     by_day: z.array(
       z.object({ date: isoDate, host: z.string(), page_views: count, visits: count }),
     ),
-    by_host: z.array(z.object({ host: z.string(), page_views: count, visits: count })),
+    by_host: z.array(trafficHost),
     top_paths: z.array(
       z.object({ host: z.string(), path: z.string(), page_views: count, visits: count }),
     ),
     top_referrers: z.array(z.object({ referrer: z.string(), host: z.string(), visits: count })),
+    previous: z.object({ from: isoDate, to: isoDate, by_host: z.array(trafficHost) }).nullable(),
   }),
 ]);
 export type AdminAnalyticsTraffic = z.infer<typeof AdminAnalyticsTrafficSchema>;
@@ -330,6 +383,7 @@ export type AdminUserSort = (typeof ADMIN_USER_SORTS)[number];
 export const AdminUserRowSchema = z.object({
   user_id: z.guid(),
   email: z.string().nullable(),
+  internal: z.boolean().optional(),
   email_confirmed_at: isoInstant.nullable(),
   created_at: isoInstant,
   last_sign_in_at: isoInstant.nullable(),
@@ -608,6 +662,7 @@ export type AdminMailTrace = z.infer<typeof AdminMailTraceSchema>;
 export const AdminOverviewRequestSchema = z.object({
   section: z.literal('overview').optional(),
   days: z.number().int().min(1).max(365),
+  internal: z.enum(['exclude', 'include']).optional(),
 });
 export type AdminOverviewRequest = z.infer<typeof AdminOverviewRequestSchema>;
 
