@@ -117,17 +117,15 @@ export const ATTACHMENT_TOTAL_BYTES_LIMIT = 1024 * 1024 * 1024;
 export const ATTACHMENT_OBJECT_COUNT_LIMIT = 2000;
 
 /**
- * The **hosted** byte ceiling, which is deliberately a different number from
+ * The **hosted Pro** byte ceiling, which is deliberately a different number from
  * the one above rather than a raise of it.
  *
  * `ATTACHMENT_TOTAL_BYTES_LIMIT` is the Supabase-backend ceiling: advisory on a
  * BYO project, in the operator's own bucket and on their own bill
  * (`plans/image-attachments-2026-09-20.md` D9), and equal to the SQL contract.
- * Hosted's bytes
- * are in R2 instead, where `attachment-grant` is the only source of an upload
- * URL and the ceiling is enforced there: 2 GiB
- * (`plans/image-management-2026-09-22.md` §1). `mintAttachmentGrant` enforces
- * it for `attachment-grant` and `mcp-api`'s `image_upload`.
+ * Hosted's bytes are in R2 instead. `mintAttachmentGrant` checks the relevant
+ * tier's ceiling for `attachment-grant` and `mcp-api`'s `image_upload`.
+ * The Pro ceiling is 2 GiB (`plans/image-management-2026-09-22.md` §1).
  *
  * Raising the shared constant instead would also raise what a BYO operator's
  * client advertises and pre-checks against, in a project this repository does
@@ -137,3 +135,9 @@ export const ATTACHMENT_OBJECT_COUNT_LIMIT = 2000;
  * the migration's scan bound (`limit 2001`) is written against that one number.
  */
 export const ATTACHMENT_HOSTED_TOTAL_BYTES_LIMIT = 2 * 1024 * 1024 * 1024;
+
+/**
+ * The hosted Free tier's stored-byte ceiling (Zain, 2026-11-29).
+ * Hosted Pro stays at `ATTACHMENT_HOSTED_TOTAL_BYTES_LIMIT`.
+ */
+export const ATTACHMENT_HOSTED_FREE_TOTAL_BYTES_LIMIT = 100 * 1024 * 1024;

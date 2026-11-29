@@ -50,7 +50,7 @@ tagged and searchable.
 | `append_to_jot`    | Add a paragraph to the end of a note                                     |
 | `list_recent_jots` | List your most recently updated notes                                    |
 | `list_open_tasks`  | List your unchecked tasks (`- [ ]`), grouped by note, with due dates     |
-| `upload_image`     | Upload a PNG or JPEG and return Markdown (Pro or self-hosted)            |
+| `upload_image`     | Upload a PNG or JPEG and return Markdown (any plan; Free stores 100 MB)  |
 | `notify`           | Send a brief question, blocker, handoff or requested completion to Inbox |
 | `inbox`            | List or resolve Inbox items when you explicitly ask                      |
 
