@@ -189,6 +189,8 @@ export const AdminAnalyticsRevenueSchema = z.discriminatedUnion('status', [
 ]);
 export type AdminAnalyticsRevenue = z.infer<typeof AdminAnalyticsRevenueSchema>;
 
+export const TRAFFIC_PRODUCTION_HOSTS = ['kinjot.com', 'blog.kinjot.com'] as const;
+
 export const AdminAnalyticsTrafficSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('unconfigured') }),
   z.object({ status: z.literal('error'), error: z.string() }),
@@ -203,12 +205,14 @@ export const AdminAnalyticsTrafficSchema = z.discriminatedUnion('status', [
      */
     from: isoDate,
     to: isoDate,
-    by_day: z.array(z.object({ date: isoDate, page_views: count, visits: count })),
+    by_day: z.array(
+      z.object({ date: isoDate, host: z.string(), page_views: count, visits: count }),
+    ),
     by_host: z.array(z.object({ host: z.string(), page_views: count, visits: count })),
     top_paths: z.array(
       z.object({ host: z.string(), path: z.string(), page_views: count, visits: count }),
     ),
-    top_referrers: z.array(z.object({ referrer: z.string(), visits: count })),
+    top_referrers: z.array(z.object({ referrer: z.string(), host: z.string(), visits: count })),
   }),
 ]);
 export type AdminAnalyticsTraffic = z.infer<typeof AdminAnalyticsTrafficSchema>;
