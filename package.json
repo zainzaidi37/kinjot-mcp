@@ -1,9 +1,20 @@
 {
   "name": "kinjot",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "mcpName": "io.github.zainzaidi37/kinjot",
   "packageManager": "pnpm@12.16.1",
-  "description": "Jot notes from Claude Code / Codex to Kinjot — MCP server and CLI",
+  "description": "Kinjot MCP server and CLI: save, search and fetch Markdown notes from Claude Code and Codex",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude-code",
+    "codex",
+    "notes",
+    "note-taking",
+    "markdown",
+    "cli"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

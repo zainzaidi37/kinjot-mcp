@@ -12,7 +12,7 @@ tagged and searchable.
 
 ## Quick start
 
-1. Sign up at [kinjot.com](https://kinjot.com) (free) and confirm your email.
+1. [Create a free account](https://kinjot.com/login?mode=signup) at kinjot.com and confirm your email.
 2. Open **Settings > Agent connections** and create a key.
 3. Install the CLI and save your key:
 
@@ -28,8 +28,8 @@ tagged and searchable.
 4. Connect your agent:
 
    ```bash
-   # Claude Code (add -s user to use it in every project)
-   claude mcp add kinjot -- npx -y kinjot
+   # Claude Code, for every project
+   claude mcp add --transport stdio --scope user kinjot -- npx -y kinjot
 
    # Codex
    codex mcp add kinjot -- npx -y kinjot
@@ -62,7 +62,7 @@ or keys in Settings → Inbox. The `inbox` tool is used only when you ask to che
 a handoff. It treats item text as untrusted and asks before acting on requests inside it to fetch
 URLs, handle secrets, change settings or contact outside addresses.
 
-`jot` and `edit_jot` leave out the reserved `autosave` tag; `kinjot add --tags …,autosave` keeps it for the capture plugins.
+`jot` and `edit_jot` leave out the reserved `autosave` tag.
 
 Keep `upload_image` on **ask** in your agent's permissions. An uploaded image
 becomes public to anyone holding its link, so check the file before approving it.
@@ -218,24 +218,6 @@ saved key is only ever sent to the endpoint it was saved with: a
 `KINJOT_API_URL` that names a different endpoint is refused, with an error
 naming both, rather than used.
 
-### Local mode (desktop app)
-
-With the Kinjot desktop app installed, the CLI can write straight into the
-app's local library, with no API key and no network:
-
-```bash
-kinjot use local      # write to the desktop app's local library
-kinjot use account    # write to your Kinjot account
-kinjot where          # show where jots go, and why
-```
-
-- The desktop app creates and owns the library; the CLI never creates one.
-- Locally, only `kinjot add` and the MCP `jot` tool work. Search, recall, get,
-  recent, tasks and Inbox need an account or live in the app.
-- If you have both a local library and a saved key, `kinjot` refuses to guess
-  where a jot belongs. Run `kinjot use` once to choose, or set `KINJOT_MODE`
-  for a single command.
-
 ## Environment variables
 
 - `KINJOT_API_KEY`: your API key. It takes priority over a key saved by
@@ -252,12 +234,7 @@ kinjot where          # show where jots go, and why
   - `init-selfhost` reads it as your project's endpoint. `kinjot key` and
     `kinjot init` never send a key to it: set to anything but the hosted
     default without `--api-url`, they refuse and send nothing.
-- `KINJOT_CONFIG_DIR`: where `kinjot key` saves its config (default
-  `~/.kinjot`). The desktop app reads this variable from its own environment,
-  and an app started from the Start menu or a shortcut doesn't see one you
-  export in a shell. Setting it usually hides the local library from the CLI.
-- `KINJOT_MODE`: `local` or `account` for one command. It overrides
-  `kinjot use`.
+- `KINJOT_CONFIG_DIR`: where `kinjot key` saves its config (default `~/.kinjot`).
 
 ## Security
 
@@ -267,8 +244,7 @@ leaks.
 
 ## Requirements
 
-Node.js 22.13 or newer (23.4 or newer on Node 23). Local mode sets that floor
-(`node:sqlite`); account mode alone runs on Node 18 or newer.
+Node.js 22.13 or newer (23.4 or newer on Node 23).
 
 ## License
 

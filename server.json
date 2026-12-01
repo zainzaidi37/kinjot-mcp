@@ -2,32 +2,25 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.zainzaidi37/kinjot",
   "title": "Kinjot",
-  "description": "Save agent output as notes, search saved notes, and retrieve them in Claude Code and Codex.",
+  "description": "Save Claude Code and Codex output as searchable Markdown notes, only when you ask.",
   "repository": {
     "url": "https://github.com/zainzaidi37/kinjot-mcp",
     "source": "github"
   },
   "websiteUrl": "https://kinjot.com/docs",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "kinjot",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "transport": { "type": "stdio" },
       "environmentVariables": [
         {
           "name": "KINJOT_API_KEY",
-          "description": "Account API key from kinjot.com Settings > Agent connections. Omit if stored with kinjot key or using desktop local capture.",
+          "description": "Account API key from kinjot.com Settings > Agent connections. Omit it if you saved one with kinjot key.",
           "format": "string",
           "isSecret": true,
-          "isRequired": false
-        },
-        {
-          "name": "KINJOT_MODE",
-          "description": "Choose account for account tools or local for desktop capture only. Required if both are configured without a saved mode choice.",
-          "format": "string",
-          "choices": ["account", "local"],
           "isRequired": false
         }
       ]
