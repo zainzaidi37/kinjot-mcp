@@ -11,6 +11,8 @@ import { sanitizeImageForUpload } from './core/index.js';
 import { cleanImageAlt, putGrantedImage, readImageFile } from './image-upload.js';
 
 export const KEY_INFO_DEADLINE_MS = 1_500;
+const REQUEST_DEADLINE_MS = 30_000;
+const SAVE_RETRY_DEADLINE_MS = 15_000;
 
 // Thin client for the mcp-api Edge Function. Note ids are generated here by
 // default — UUIDs are client-generated throughout kinjot.
@@ -69,14 +71,22 @@ export interface SaveNoteInput {
   vocabularyOwner?: string;
 }
 
-export interface SavedNote {
+export type SavedNote = SavedNoteDetails | RecoveredSave;
+
+interface SavedNoteDetails {
   aiExcluded?: boolean;
   id: string;
+  short_id?: number | null;
   title: string;
   created_at: string;
   tags: string[];
   existingTags?: string[];
   vocabularyOwner?: string;
+}
+
+interface RecoveredSave {
+  id: string;
+  recovered: true;
 }
 
 export interface EditNoteInput {
@@ -131,6 +141,14 @@ export interface InboxContext {
   note?: string;
   session_id?: string;
 }
+
+export function inboxContextMetadata({ repo, branch, note }: InboxContext) {
+  return {
+    place: [repo, branch].filter(Boolean).join('@'),
+    jot: note && parseNoteLabel(note) !== null ? `jot ${note}` : undefined,
+  };
+}
+
 export interface InboxNotifyInput {
   id?: string;
   kind: InboxKind;
@@ -267,6 +285,13 @@ export class ApiError extends Error {
   }
 }
 
+function isUncertainSave(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  const { status } = error;
+  // `NotesApi` rejects a 2xx when the success reply is unreadable or invalid.
+  return status === 0 || (status >= 200 && status < 300) || (status >= 500 && status < 600);
+}
+
 export class NotesApi {
   constructor(
     private readonly config: Config,
@@ -280,9 +305,12 @@ export class NotesApi {
       .digest('hex');
   }
 
+  keyDetails(deadlineMs?: number) {
+    return this.call('key_info', wireSchemas.key_info, {}, deadlineMs);
+  }
+
   async keyInfo(deadlineMs?: number): Promise<ApiKeyAccess> {
-    const result = await this.call('key_info', wireSchemas.key_info, {}, deadlineMs);
-    return result.access;
+    return (await this.keyDetails(deadlineMs)).access;
   }
 
   async uploadImage(input: UploadImageInput): Promise<UploadedImage> {
@@ -368,15 +396,16 @@ export class NotesApi {
       : error;
   }
 
-  async saveNote(input: SaveNoteInput): Promise<SavedNote & { aiExcluded: boolean }> {
-    if (input.id !== undefined && !isUuidShapeAnyCase(input.id)) {
+  async saveNote(input: SaveNoteInput): Promise<SavedNote> {
+    const { id: suppliedId } = input;
+    if (suppliedId !== undefined && !isUuidShapeAnyCase(suppliedId)) {
       throw new Error('note id must be a UUID in 8-4-4-4-12 hexadecimal form');
     }
     const vocabularyOwner = this.vocabularyOwner();
     const vocabulary = input.vocabularyOwner === vocabularyOwner ? input.vocabulary : undefined;
     const tags = input.tags ? normalizeTags(input.tags, vocabulary) : [];
-    const response = await this.call('save_note', wireSchemas.save_note, {
-      id: input.id?.toLowerCase() ?? crypto.randomUUID(),
+    const params = {
+      id: suppliedId?.toLowerCase() ?? crypto.randomUUID(),
       title: input.title,
       body: input.body,
       // Normalized here, the single choke point, so the CLI and the MCP
@@ -384,14 +413,40 @@ export class NotesApi {
       tags: input.tags ? tags : undefined,
       folder: input.folder,
       source: input.source ?? 'mcp',
-    });
-    return {
-      ...response.note,
-      tags,
-      existingTags: response.existing_tags,
-      vocabularyOwner,
-      aiExcluded: response.ai_excluded === true,
     };
+    const save = async (deadlineMs?: number) => {
+      const response = await this.call('save_note', wireSchemas.save_note, params, deadlineMs, {
+        preserveRefusalStatus: suppliedId === undefined,
+      });
+      return {
+        ...response.note,
+        tags,
+        existingTags: response.existing_tags,
+        vocabularyOwner,
+        aiExcluded: response.ai_excluded === true,
+      };
+    };
+    if (suppliedId !== undefined) return save();
+
+    const deadline = this.options.deadlineMs ?? REQUEST_DEADLINE_MS;
+    try {
+      return await save(Math.min(deadline, REQUEST_DEADLINE_MS));
+    } catch (error) {
+      if (!isUncertainSave(error)) throw error;
+    }
+    try {
+      return await save(Math.min(deadline, SAVE_RETRY_DEADLINE_MS));
+    } catch (error) {
+      const { id, source } = params;
+      if (error instanceof ApiError && error.status === 409 && error.kind === 'note_id_conflict') {
+        return { id, recovered: true };
+      }
+      const check = source === 'cli' ? 'kinjot get' : 'get_jot';
+      throw new ApiError(
+        0,
+        `The save may have landed (id ${id}). Check with ${check} ${id.slice(0, 8)} before saving again.`,
+      );
+    }
   }
 
   async listRecentNotes(limit = 10): Promise<SearchHit[]> {
@@ -516,11 +571,19 @@ export class NotesApi {
     action: string,
     schema: z.ZodType<T>,
     params: Record<string, unknown>,
-    deadlineMs = this.options.deadlineMs ?? 30_000,
+    deadlineMs = this.options.deadlineMs ?? REQUEST_DEADLINE_MS,
+    { preserveRefusalStatus = false } = {},
   ): Promise<T> {
     const controller = new AbortController();
     const signal = controller.signal;
-    const timeoutError = () => new ApiError(0, `request to ${this.config.apiUrl} timed out`);
+    let refusalStatus: number | undefined;
+    const timeoutError = () =>
+      refusalStatus === undefined
+        ? new ApiError(0, `request to ${this.config.apiUrl} timed out`)
+        : new ApiError(
+            refusalStatus,
+            `request failed with ${refusalStatus} (error body timed out)`,
+          );
     const timer = setTimeout(() => controller.abort(), deadlineMs);
     let onAbort: () => void;
     const aborted = new Promise<never>((_, reject) => {
@@ -544,6 +607,10 @@ export class NotesApi {
         throw new ApiError(0, `could not reach ${this.config.apiUrl}: ${(cause as Error).message}`);
       }
 
+      // A stalled error body must not turn a definite refusal into a retry.
+      if (preserveRefusalStatus && response.status >= 400 && response.status < 500) {
+        refusalStatus = response.status;
+      }
       const body = (await response.json().catch(() => null)) as {
         error?: string;
         code?: string;

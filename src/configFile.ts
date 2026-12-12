@@ -46,10 +46,9 @@ interface StoredConfig {
   mode?: KinjotMode;
 }
 
-// os.homedir() rather than XDG_CONFIG_HOME/%APPDATA%: an MCP host launches
-// this process with its own, often-stripped env (no XDG/APPDATA vars), but
-// os.homedir() is resolved from the OS user record, not env — it names the
-// same directory whether kinjot is run from a shell or an MCP host.
+// `homedir()` uses the process's HOME (USERPROFILE on Windows) before
+// falling back to the OS user record. If the shell and MCP host see different
+// homes, set `KINJOT_CONFIG_DIR` in both to point them at the same config.
 export function configDir(env: Record<string, string | undefined> = process.env): string {
   return env.KINJOT_CONFIG_DIR?.trim() || join(homedir(), '.kinjot');
 }

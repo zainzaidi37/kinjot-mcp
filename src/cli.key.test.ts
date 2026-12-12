@@ -77,7 +77,7 @@ describe('runKey', () => {
     expect(stdout.all()).toContain('mcpServers');
     // The key was saved under KINJOT_CONFIG_DIR, so the server must read it there.
     expect(stdout.all()).toContain(
-      `claude mcp add kinjot -e KINJOT_CONFIG_DIR='${dir}' -- npx -y kinjot`,
+      `claude mcp add --scope user kinjot -e KINJOT_CONFIG_DIR='${dir}' -- npx -y kinjot`,
     );
     expect(stdout.all()).toContain(
       `codex mcp add kinjot --env KINJOT_CONFIG_DIR='${dir}' -- npx -y kinjot`,

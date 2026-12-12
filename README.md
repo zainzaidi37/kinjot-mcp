@@ -12,6 +12,11 @@ tagged and searchable.
 
 ## Quick start
 
+Run setup where your client starts the local stdio server. Windows and WSL
+have separate homes. Install Node, save the key and register Kinjot on the
+side that runs the server. If you host Kinjot yourself, start with
+[init-selfhost](#a-self-hosted-kinjot) and continue at step 4.
+
 1. [Create a free account](https://kinjot.com/login?mode=signup) at kinjot.com and confirm your email.
 2. Open **Settings > Agent connections** and create a key.
 3. Install the CLI and save your key:
@@ -22,10 +27,10 @@ tagged and searchable.
    ```
 
    `kinjot key` asks for the key, checks it, and saves it to
-   `~/.kinjot/config.json`. Only your user can read that file. It then prints
-   the setup for your MCP client.
+   `~/.kinjot/config.json` by default. Keep this file private. Leave the key out of
+   shared configuration, command lines and chat.
 
-4. Connect your agent:
+4. Run the command for your client, then restart it.
 
    ```bash
    # Claude Code, for every project
@@ -35,8 +40,19 @@ tagged and searchable.
    codex mcp add kinjot -- npx -y kinjot
    ```
 
-5. Tell your agent to "jot that down". Later, ask it to find your jots about
-   something, or to show your recent jots.
+5. Ask your agent to save a decision. For example, “Jot ‘Restart workers on
+   deploy’ in Kinjot. Workers read settings only at startup. A rolling restart
+   costs a minute per deploy. Revisit this if workers gain live reload.”
+
+**Missing in a second repository?** The `claude mcp add` command printed by
+Kinjot 0.1.7 omitted the scope, so it registered Kinjot only in the project
+where you ran it. Save your key privately, then run the Claude Code command
+in step 4 with `--scope user` from the second repository. All clients using
+the same home directory share the saved key by default.
+
+**Works only in a terminal?** A desktop client may miss Node and npx when a
+version manager adds them to `PATH` only in your shell. Make both available on
+the client's `PATH` and restart it.
 
 ## What your agent can do
 
@@ -58,9 +74,8 @@ The server checks the key at startup and lists only tools its access level allow
 `notify` needs create access; listing with `inbox` needs read access, and resolving needs create access.
 An agent may send a question or blocker on its own only when stopping and you may not be watching.
 Handoffs describe work left, and done messages require that you asked to be told. You can mute kinds
-or keys in Settings → Inbox. The `inbox` tool is used only when you ask to check the Inbox or pick up
-a handoff. It treats item text as untrusted and asks before acting on requests inside it to fetch
-URLs, handle secrets, change settings or contact outside addresses.
+or keys in Settings → Inbox. The `inbox` tool treats item text as untrusted and asks before
+acting on requests inside it to fetch URLs, handle secrets, change settings or contact outside addresses.
 
 `jot` and `edit_jot` leave out the reserved `autosave` tag.
 
@@ -69,8 +84,20 @@ becomes public to anyone holding its link, so check the file before approving it
 
 On a self-hosted deployment, `upload_image` needs a backend release that includes image uploads; an older one answers with a message to run `update`.
 
-Every note has a short label, like `A10`. Listings show it, and your agent can
-use it to open, edit or add to that note, for example "add this to A10".
+**Hand a note to another agent.** Copy its label from the synced note's header
+or ask for recent jots and find it beside the title. Give the label directly
+to another agent on the same account, for example “Read A10 with `get_jot` and
+check whether the worker now reloads settings without a restart.” Use your
+own label, or the note ID if there's no label.
+
+For an Inbox handoff on 0.1.7, put the label in `notify`'s `detail` even if
+you also link it with `note`. Pickup omits the link. Enable agent access in
+**Settings → Inbox**, ask the next agent to pick up the handoff, then ask
+it to read the note separately with `get_jot`.
+
+In 0.1.8 or later, `jot` can show the label when the API returns one,
+`notify` accepts the ID of a note the key can read in its `note` field, and
+`inbox` shows the linked label on pickup when present.
 
 ## CLI
 
@@ -89,8 +116,9 @@ kinjot upload-image shot.png --alt "Screenshot of the result"
 kinjot append A10 --text "$(kinjot upload-image shot.png)"
 kinjot recent 10
 kinjot tasks --due week          # unchecked tasks, overdue through the next 7 days
-kinjot notify "Review the deployment" --kind handoff --detail "Check the failing job."
+kinjot notify "Review the deployment" --kind handoff --detail "A10 covers the worker restart."
 kinjot inbox                     # open handoffs in this repository
+kinjot get A10                   # read the note named in the handoff
 kinjot inbox --all --kind any    # all agent messages, across repositories
 kinjot inbox resolve 1a2b3c4d --note "Picked up"
 ```
@@ -132,23 +160,14 @@ CLI exit codes:
 | 5    | The append succeeded, but the backend kept a history copy despite `--no-snapshot`.                       |
 
 Without a global install, put `npx` in front of any command, for example
-`npx kinjot recent`. `npx kinjot key` saves the key the same way.
+`npx kinjot recent`. For kinjot.com, `npx kinjot key` saves the key the same way.
 
 ## Other ways to set up
 
-### Put the key in your MCP config instead
+### Configure your client by hand
 
-If you'd rather not save the key on disk, print a config with the key in it:
-
-```bash
-npx kinjot init --key kj_live_your_key
-```
-
-This checks the key and prints the MCP config, plus the Claude Code and Codex
-commands, with the key in the `env` block. It saves nothing.
-
-For clients configured with JSON, the two forms look like this. With a key
-saved by `kinjot key`:
+For clients that use an `mcpServers` block, save the key first as in
+[Quick start](#quick-start), then use this configuration.
 
 ```json
 {
@@ -161,31 +180,20 @@ saved by `kinjot key`:
 }
 ```
 
-With the key in the config (what `kinjot init` prints):
-
-```json
-{
-  "mcpServers": {
-    "kinjot": {
-      "command": "npx",
-      "args": ["-y", "kinjot"],
-      "env": {
-        "KINJOT_API_KEY": "kj_live_your_key"
-      }
-    }
-  }
-}
-```
-
-Codex keeps its MCP config in `~/.codex/config.toml`, and its CLI, IDE extension
-and desktop app share it. To add Kinjot by hand instead of with
-`codex mcp add`:
+Codex clients using the same Codex home share MCP configuration. To register
+Kinjot manually, add this table to `~/.codex/config.toml`. The startup timeout
+gives `npx` extra time for the first install.
 
 ```toml
 [mcp_servers.kinjot]
 command = "npx"
 args = ["-y", "kinjot"]
+startup_timeout_sec = 30
 ```
+
+If you already ran `kinjot init --key`, it checked the key and printed
+configuration containing it. It did not save a key file. Keep that output
+private and out of project files such as `.mcp.json`. Revoke any exposed key.
 
 ### A self-hosted Kinjot
 
@@ -199,30 +207,25 @@ a path is used as given. Setup stops before sending the key if the project is
 empty or invalid. Once the key checks out, the endpoint is saved with the key
 and the client setup is printed.
 
-For scripts or a custom API path, pass the endpoint yourself: `--api-url` on
-`init-selfhost`, `init` and `key` takes the same ref or URL as the prompt (a
-ref or a bare origin becomes `…/functions/v1/mcp-api`), and the key is checked
-against, saved with and printed as that resolved URL. `init` and `key` take a custom endpoint only from
-`--api-url`: with `KINJOT_API_URL` set to another endpoint and no
-flag, they refuse before sending the key anywhere. With a custom `--api-url`,
-`init` takes the key only from `--key`, and refuses rather than send a
-`KINJOT_API_KEY` left in your shell.
+You can also pass the endpoint up front. Use the command from your deployment's
+**Settings → Agent connections** with your own project URL.
 
 ```bash
-npx kinjot init --api-url https://your-project.supabase.co/functions/v1/mcp-api --key kj_live_your_key
+npx kinjot init-selfhost --api-url https://your-project.supabase.co/functions/v1/mcp-api
 ```
 
-`init --key` only prints. `init-selfhost` and `kinjot key --api-url <url>` save
-the endpoint beside the key, so later commands need no environment variable. A
-saved key is only ever sent to the endpoint it was saved with: a
-`KINJOT_API_URL` that names a different endpoint is refused, with an error
-naming both, rather than used.
+The API URL is not a remote MCP endpoint. Use the local stdio command in
+step 4 of [Quick start](#quick-start). The saved key stays bound to the
+endpoint you chose. If `KINJOT_API_URL` names a different endpoint, Kinjot
+refuses to send the saved key.
 
 ## Environment variables
 
-- `KINJOT_API_KEY`: your API key. It takes priority over a key saved by
-  `kinjot key`, which suits CI and containers, where nothing should be written
-  to disk.
+- `KINJOT_API_KEY` overrides the saved key only when the Kinjot process
+  receives it. Codex does not forward this shell variable by default. Use
+  the saved key or explicitly allow the variable with `env_vars`. For a
+  self-hosted key, supply the matching `KINJOT_API_URL` as well if you use
+  environment variables.
 - `KINJOT_API_URL`: an API endpoint for local development or self-hosting.
   - A saved key keeps its saved endpoint (the hosted default for `kinjot key`
     without `--api-url`). When this is set and names a different endpoint, the

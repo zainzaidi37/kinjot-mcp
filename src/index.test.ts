@@ -176,6 +176,53 @@ describe('resolveConfig', () => {
   });
 });
 
+describe('NotesApi.saveNote', () => {
+  it.each([0, 200, 502])(
+    'K2: a lost save reply (status %i) recovers the committed id without inserting a second jot',
+    async (status) => {
+      const rows = new Map<string, string>();
+      const requests: string[] = [];
+      const api = new NotesApi(
+        { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
+        async (_, init) => {
+          const payload = String(init?.body);
+          requests.push(payload);
+          const { id, title } = JSON.parse(payload) as { id: string; title: string };
+          if (rows.has(id)) return jsonResponse(409, { code: 'note_id_conflict' });
+          rows.set(id, title);
+          if (requests.length === 1) {
+            if (status === 0) throw new Error('connection dropped after commit');
+            if (status === 200) return new Response('{"note":', { status });
+            return jsonResponse(status, { error: 'bad gateway' });
+          }
+          return jsonResponse(200, { note: { id, title, created_at: '2026-12-01T00:00:00Z' } });
+        },
+      );
+
+      const saved = await api.saveNote({
+        title: 'Deploy fix',
+        body: 'Fix the proxy',
+        tags: ['Infra'],
+      });
+
+      expect(rows.size).toBe(1);
+      const [id] = rows.keys();
+      expect(requests).toEqual([requests[0], requests[0]]);
+      expect(saved).toEqual({ id, recovered: true });
+
+      // A capture plugin supplies its own id and must decide whether to read back.
+      rows.clear();
+      requests.length = 0;
+      await expect(
+        api.saveNote({ id, title: 'Explicit', body: 'Retry later' }),
+      ).rejects.toMatchObject({
+        status,
+      });
+      expect(requests).toHaveLength(1);
+    },
+  );
+});
+
 describe('buildServer', () => {
   it('jot forwards title, body, tags, and folder in the save request', async () => {
     const uuid = vi

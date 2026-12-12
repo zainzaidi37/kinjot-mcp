@@ -232,7 +232,12 @@ it.each(['account key', 'account endpoint', 'account to local', 'local replaceme
           JSON.stringify({ ...pointer, workspace_uuid: secondWorkspace }),
         );
       } else {
-        expect(JSON.stringify(failed)).toContain('synthetic temporary save failure');
+        const firstSave = requests
+          .slice(switchIndex)
+          .find(({ body }) => body.action === 'save_note');
+        expect(JSON.stringify(failed)).toContain(
+          `The save may have landed (id ${firstSave?.body.id})`,
+        );
         failAccount = false;
       }
       const repaired = await jot('B repaired', ['zeta']);

@@ -116,7 +116,10 @@ export function resolveConfig(
   const loaded = loadStored();
   const stored = typeof loaded === 'string' ? { apiKey: loaded } : loaded;
   if (stored?.apiKey === undefined) {
-    throw new Error('No API key found. Run `kinjot key` to set one up, or set KINJOT_API_KEY.');
+    const dir = loadStored === defaultLoadStored ? configDir() : configDir(env);
+    throw new Error(
+      `No API key found. Checked ${configFilePath(dir)}. Run \`kinjot key\` to set one up, or set KINJOT_API_KEY.`,
+    );
   }
   if (!API_KEY_PATTERN.test(stored.apiKey)) {
     throw new Error(

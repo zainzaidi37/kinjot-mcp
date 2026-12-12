@@ -5,6 +5,7 @@ import {
   NotesApi,
   OPEN_TASK_DUE_FILTERS,
   formatOpenTasks,
+  inboxContextMetadata,
   localDate,
   type ApiErrorKind,
   type RecallMatch,
@@ -32,12 +33,17 @@ import { openLocalLibrary } from './local/library.js';
 import { pointerExists, pointerPath } from './local/pointer.js';
 import { resolveMode } from './mode.js';
 import { readHiddenLine, withoutPasteMarkers, type ReadHiddenLineOptions } from './prompt.js';
-import { noteHandle } from './handle.js';
+import {
+  noteHandle,
+  NotifyNoteError,
+  parseNotifyNote,
+  resolveNotifyNote,
+  savedNoteIdentity,
+} from './handle.js';
 import { isUuidShapeAnyCase } from './uuid.js';
 import { appendTextUsageError } from './append-text.js';
 import { gitContext } from './git-context.js';
 import { cachedMuteState, refreshMute } from './inbox-cache.js';
-import { parseNoteLabel } from './core/note-label.js';
 
 /**
  * The running version comes from package.json so the CLI and MCP initialize
@@ -275,6 +281,12 @@ function printRecall(matches: RecallMatch[], query: string): void {
   console.log(`Read one with: kinjot get <label|id-prefix|uuid>`);
 }
 
+const ACCESS_LABELS = {
+  read: 'Read only',
+  read_create: 'Read and create',
+  full: 'Full access',
+} as const;
+
 const ACCESS_LINES = {
   read: 'API key access: Read only — can read notes; cannot create or edit.',
   read_create:
@@ -289,6 +301,9 @@ async function printKeyAccess(api: NotesApi, write: (line: string) => void): Pro
     // The key was already validated; the level hint must not interrupt setup.
   }
 }
+
+const MCP_RESTART_PROMPT =
+  'Restart your MCP client, then ask your agent "Show me my three most recent Kinjot notes."';
 
 async function runInit(flags: Map<string, string>, env: NodeJS.ProcessEnv): Promise<void> {
   rejectUnknownFlags(flags, ['key', 'api-url']);
@@ -332,17 +347,21 @@ async function runInit(flags: Map<string, string>, env: NodeJS.ProcessEnv): Prom
   const codexApiUrl =
     apiUrl === DEFAULT_API_URL ? '' : ` --env KINJOT_API_URL=${shellQuote(apiUrl)}`;
   console.log('With the Claude Code CLI:\n');
-  console.log(`claude mcp add kinjot -e KINJOT_API_KEY=${key}${claudeApiUrl} -- npx -y kinjot`);
+  console.log(
+    `claude mcp add --scope user kinjot -e KINJOT_API_KEY=${key}${claudeApiUrl} -- npx -y kinjot`,
+  );
   console.log('\nWith the Codex CLI:\n');
   console.log(`codex mcp add kinjot --env KINJOT_API_KEY=${key}${codexApiUrl} -- npx -y kinjot`);
-  console.log("\nOr add this to any other MCP client's JSON config (such as .mcp.json):\n");
+  console.log(
+    '\nFor other MCP clients, add this JSON to your private user config. It contains your API key. Never share or commit it.\n',
+  );
   console.log(JSON.stringify(mcpConfig, null, 2));
-  console.log('\nThen tell your agent to "jot that down" — done.');
   console.log(
     apiUrl === DEFAULT_API_URL
       ? '\nTip: `kinjot key` stores the key once for all terminals and MCP configs — no env block needed.'
       : '\nTip: `kinjot key --api-url <url>` stores the validated key and custom endpoint together.',
   );
+  console.log(`\n${MCP_RESTART_PROMPT}`);
 }
 
 export interface RunSelfHostDeps extends RunKeyDeps {
@@ -573,6 +592,13 @@ function runUse(positional: string[], env: NodeJS.ProcessEnv): void {
   }
 }
 
+function whereText(value: string): string {
+  return terminalSafe(value)
+    .replace(/[\t\p{Bidi_Control}\u2028\u2029]/gu, '')
+    .replace(/kj_live_[\w-]{43}/g, '[redacted]')
+    .replace(/(https?:\/\/)[^/?#]+@/gi, '$1[redacted]@');
+}
+
 /**
  * `kinjot where` — required by §5.4, because mode selection that cannot be
  * inspected gets mis-diagnosed as data loss.
@@ -582,53 +608,65 @@ function runUse(positional: string[], env: NodeJS.ProcessEnv): void {
  * something is already wrong, so an ambiguous machine and a dangling library
  * both have to print their explanation rather than a stack of one line.
  */
-export function runWhere(env: NodeJS.ProcessEnv): void {
+export async function runWhere(env: NodeJS.ProcessEnv): Promise<void> {
   let resolution;
   try {
     resolution = resolveMode(env);
   } catch (error) {
     console.log(`mode:   unresolved`);
-    console.log(`why:    ${terminalSafe(error instanceof Error ? error.message : String(error))}`);
+    console.log(`why:    ${whereText(error instanceof Error ? error.message : String(error))}`);
     process.exitCode = 1;
     return;
   }
 
   console.log(`mode:   ${resolution.mode}`);
-  console.log(`why:    ${terminalSafe(resolution.why)}`);
-  console.log(`config: ${configDir(env)}`);
+  console.log(`why:    ${whereText(resolution.why)}`);
+  console.log(`config: ${whereText(configDir(env))}`);
 
   if (resolution.mode === 'account') {
+    let config;
     try {
-      console.log(
-        `target: ${terminalSafe(resolveConfig(env, () => loadStoredConfig(configDir(env))).apiUrl)}`,
-      );
+      config = resolveConfig(env, () => loadStoredConfig(configDir(env)));
     } catch (error) {
       console.log(`target: unavailable`);
-      console.log(
-        `error:  ${terminalSafe(error instanceof Error ? error.message : String(error))}`,
-      );
+      console.log(`error:  ${whereText(error instanceof Error ? error.message : String(error))}`);
       process.exitCode = 1;
+      return;
+    }
+
+    console.log(`target: ${whereText(config.apiUrl)}`);
+    try {
+      const info = await new NotesApi(config).keyDetails(KEY_INFO_DEADLINE_MS);
+      console.log(`account: ${whereText(info.account ?? '').trim() || 'unavailable'}`);
+      console.log(
+        `key:    ${whereText(info.name ?? '').trim() || 'unavailable'}, ${ACCESS_LABELS[info.access]}`,
+      );
+      console.log(`plan:   ${info.pro === undefined ? 'unavailable' : info.pro ? 'Pro' : 'Free'}`);
+    } catch (error) {
+      const reason =
+        error instanceof ApiError && error.status === 401 ? 'key rejected' : 'key lookup failed';
+      console.log(`access: unavailable (${reason})`);
     }
     return;
   }
 
-  console.log(`pointer: ${pointerPath(resolution.dir)}`);
+  console.log(`pointer: ${whereText(pointerPath(resolution.dir))}`);
   try {
     const library = openLocalLibrary(resolution.dir);
     try {
       // db_path and the workspace id come from the pointer file and the
       // library's own meta row — file-controlled strings, same posture as
       // note fields: strip on display, never on store.
-      console.log(`target: ${terminalSafe(library.path)}`);
+      console.log(`target: ${whereText(library.path)}`);
       console.log(
-        `library: workspace ${terminalSafe(library.workspaceId)}, schema version ${library.schemaVersion}`,
+        `library: workspace ${whereText(library.workspaceId)}, schema version ${library.schemaVersion}`,
       );
     } finally {
       library.close();
     }
   } catch (error) {
     console.log(`target: unavailable`);
-    console.log(`error:  ${terminalSafe(error instanceof Error ? error.message : String(error))}`);
+    console.log(`error:  ${whereText(error instanceof Error ? error.message : String(error))}`);
     process.exitCode = 1;
   }
 }
@@ -666,10 +704,10 @@ export function storedMcpSetupText(setup: { configDir?: string }): string {
   };
   return [
     'With the Claude Code CLI:\n\n',
-    `claude mcp add kinjot${claudeEnv} -- npx -y kinjot\n`,
+    `claude mcp add --scope user kinjot${claudeEnv} -- npx -y kinjot\n`,
     '\nWith the Codex CLI:\n\n',
     `codex mcp add kinjot${codexEnv} -- npx -y kinjot\n`,
-    "\nOr add this to any other MCP client's JSON config (such as .mcp.json):\n\n",
+    '\nFor other MCP clients, add this JSON to your private user config.\n\n',
     `${JSON.stringify({ mcpServers: { kinjot: server } }, null, 2)}\n`,
   ].join('');
 }
@@ -729,6 +767,7 @@ export async function runKey(deps: RunKeyDeps = {}): Promise<void> {
       : 'Saved — Kinjot will use this key and custom endpoint automatically.\n\n',
   );
   printStoredMcpSetup(stdout, { configDir: env.KINJOT_CONFIG_DIR?.trim() || undefined });
+  stdout.write(`\n${MCP_RESTART_PROMPT}\n`);
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
@@ -799,7 +838,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       case 'where':
         rejectUnknownFlags(flags, []);
         if (positional.length) throw new UsageError('usage: kinjot where');
-        runWhere(process.env);
+        await runWhere(process.env);
         return;
       case 'add': {
         rejectUnknownFlags(flags, ['body', 'tags', 'folder', 'id']);
@@ -827,8 +866,12 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           folder: flags.get('folder'),
           source: 'cli',
         });
+        if ('recovered' in note) {
+          console.log(`Jotted (id ${note.id}). Recovered after retry.`);
+          return;
+        }
         console.log(
-          `Jotted "${terminalSafe(note.title)}" (id ${terminalSafe(note.id)})${note.aiExcluded ? " into a No AI folder: agents can't read it back." : '.'}`,
+          `Jotted "${terminalSafe(note.title)}" (${terminalSafe(savedNoteIdentity(note))})${note.aiExcluded ? " into a No AI folder: agents can't read it back." : '.'}`,
         );
         return;
       }
@@ -888,9 +931,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           throw new UsageError('--agent is invalid');
         const id = flags.get('id') ?? crypto.randomUUID();
         if (!isUuidShapeAnyCase(id)) throw new UsageError('--id must be a UUID');
-        const note = flags.get('note');
-        if (note !== undefined && parseNoteLabel(note) === null)
-          throw new UsageError('--note must be a jot label');
+        const noteRef = parseNotifyNote(flags.get('note'));
         const prs = rest
           .flatMap((arg, index) => (arg === '--pr' ? [rest[index + 1]!] : []))
           .filter((pr) =>
@@ -917,6 +958,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
             answer = { id, status: 'muted', repeat_count: 0 };
         }
         if (!answer) {
+          const note = await resolveNotifyNote(backend, noteRef);
           const sent = await backend.inboxNotify({
             id: id.toLowerCase(),
             kind: kind as 'question' | 'blocker' | 'handoff' | 'done' | 'waiting',
@@ -927,7 +969,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
               ...(await gitContext(flags.get('cwd') ?? process.cwd())),
               ...(agent ? { agent } : {}),
               ...(prs.length ? { prs } : {}),
-              ...(note ? { note: note.replace(/^#/, '').toUpperCase() } : {}),
+              ...(note ? { note } : {}),
               ...(session ? { session_id: session } : {}),
             },
           });
@@ -1001,8 +1043,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           if (!repo && !flags.has('all'))
             console.log('Repository could not be detected; showing all repositories.');
           for (const item of result.items.slice(0, 10)) {
+            const { place, jot } = inboxContextMetadata(item.context);
+            const metadata = [place, jot].filter(Boolean).join(' · ');
             console.log(
-              `${terminalSafe(item.id)}  ${terminalSafe(item.kind.toUpperCase())}  ${terminalSafe(item.title)}`,
+              `${terminalSafe(item.id)}  ${terminalSafe(item.kind.toUpperCase())}  ${terminalSafe(item.title)}${metadata ? ` — ${terminalSafe(metadata)}` : ''}`,
             );
             // Every detail line is indented, so a multi-line detail cannot
             // print a line that reads as another Inbox item.
@@ -1149,7 +1193,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     // (db_path, API error bodies) — the same smuggling surface as a title.
     console.error(`error: ${terminalSafe(message)}`);
     process.exitCode =
-      error instanceof UsageError
+      error instanceof UsageError || error instanceof NotifyNoteError
         ? 2
         : error instanceof ApiError &&
             error.kind !== 'ai_configuration_missing' &&

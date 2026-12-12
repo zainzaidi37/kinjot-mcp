@@ -220,7 +220,9 @@ describe('tools/list wire', () => {
       expect(tools.map((tool) => tool.name).sort()).toEqual(ACCESS_TOOLS[access ?? 'full']);
       expect(JSON.stringify(linked.wire).includes('"$schema"')).toBe(false);
       for (const tool of tools) {
-        expect(Object.keys(tool).sort()).toEqual(['description', 'inputSchema', 'name', 'title']);
+        const keys = ['description', 'inputSchema', 'name', 'title'];
+        if (tool.name !== 'edit_jot') keys.unshift('annotations');
+        expect(Object.keys(tool).sort()).toEqual(keys);
         expect(tool.inputSchema.type).toBe('object');
         expect(tool.inputSchema.additionalProperties).toBe(false);
       }

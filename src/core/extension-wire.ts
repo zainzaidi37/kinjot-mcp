@@ -120,7 +120,12 @@ export const EXTENSION_RESPONSE_SCHEMAS = /* @__PURE__ */ (() =>
     }),
     save_note: z.object({
       ai_excluded: z.unknown().optional(),
-      note: z.object({ id: z.string(), title: z.string(), created_at: z.string() }),
+      note: z.object({
+        id: z.string(),
+        short_id: z.number().int().nullable().optional(),
+        title: z.string(),
+        created_at: z.string(),
+      }),
       // The vocabulary is a hint for later tag spelling. A missing or malformed
       // hint must not turn a completed save into a parse failure.
       existing_tags: z.array(z.string()).optional().catch(undefined),
