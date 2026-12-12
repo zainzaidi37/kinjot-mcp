@@ -34,6 +34,7 @@ export const EXTENSION_API_URL =
 export const EXTENSION_ACTIONS = [
   'key_info',
   'save_note',
+  'save_clip',
   'list_recent_notes',
   'search_notes',
   'get_note',
@@ -68,6 +69,10 @@ const noteReference = /* @__PURE__ */ (() =>
     z.object({ short_id: z.number().int().min(1).max(2147483647) }).strict(),
   ]))();
 
+export const EXTENSION_OWNER_REF_PATTERN = /^v1:[0-9a-f]{64}$/;
+
+const ownerRef = /* @__PURE__ */ (() => z.string().regex(EXTENSION_OWNER_REF_PATTERN))();
+
 /** The params each action takes, without `action`. */
 export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
   ({
@@ -79,6 +84,14 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
       tags: z.array(z.string()).optional(),
       folder: z.string().optional(),
       source: z.literal('mcp'),
+    }),
+    save_clip: z.object({
+      expected_owner_ref: ownerRef,
+      folder_id: z.guid().nullable(),
+      id: z.guid(),
+      title: z.string(),
+      body: z.string(),
+      tags: z.array(z.string()),
     }),
     list_recent_notes: z.object({ limit: z.number().optional() }),
     search_notes: z.object({ query: z.string().min(1).max(1000) }),
@@ -103,6 +116,20 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
     revoke_key: z.object({}),
   }) satisfies Record<ExtensionAction, z.ZodType>)();
 
+const saveResponse = /* @__PURE__ */ (() =>
+  z.object({
+    ai_excluded: z.unknown().optional(),
+    note: z.object({
+      id: z.string(),
+      short_id: z.number().int().nullable().optional(),
+      title: z.string(),
+      created_at: z.string(),
+    }),
+    // The vocabulary is a hint for later tag spelling. A missing or malformed
+    // hint must not turn a completed save into a parse failure.
+    existing_tags: z.array(z.string()).optional().catch(undefined),
+  }))();
+
 /** The 200 body each action answers. */
 export const EXTENSION_RESPONSE_SCHEMAS = /* @__PURE__ */ (() =>
   ({
@@ -114,21 +141,14 @@ export const EXTENSION_RESPONSE_SCHEMAS = /* @__PURE__ */ (() =>
      */
     key_info: z.object({
       access: z.enum(API_KEY_ACCESS_LEVELS),
+      owner_ref: ownerRef.optional().catch(undefined),
       name: z.string().optional().catch(undefined),
       account: z.string().optional().catch(undefined),
       pro: z.boolean().optional().catch(undefined),
     }),
-    save_note: z.object({
-      ai_excluded: z.unknown().optional(),
-      note: z.object({
-        id: z.string(),
-        short_id: z.number().int().nullable().optional(),
-        title: z.string(),
-        created_at: z.string(),
-      }),
-      // The vocabulary is a hint for later tag spelling. A missing or malformed
-      // hint must not turn a completed save into a parse failure.
-      existing_tags: z.array(z.string()).optional().catch(undefined),
+    save_note: saveResponse,
+    save_clip: saveResponse.extend({
+      note: saveResponse.shape.note.extend({ id: z.guid(), folder_id: z.guid().nullable() }),
     }),
     list_recent_notes: z.object({ notes: z.array(searchHit) }),
     search_notes: z.object({ notes: z.array(searchHit), total: z.number() }),
@@ -235,6 +255,9 @@ export const EXTENSION_ERROR_CODES = [
   'recall_rate_limited',
   'ai_configuration_missing',
   'note_id_conflict',
+  'owner_mismatch',
+  'destination_unavailable',
+  'upgrade_required',
   'id_conflict',
   'invalid_key',
   'rate_limited',
