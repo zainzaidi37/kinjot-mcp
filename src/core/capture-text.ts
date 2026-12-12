@@ -9,7 +9,6 @@
  * extension's finish step (`plans/browser-extension-2026-11-03.md` §5.5).
  *
  * `splitLongText` packs paragraphs within a UTF-16 budget supplied by the caller.
- * The browser extension reserves space for each part's metadata in `buildPieces`.
  */
 
 /** `NOTE_LIMIT` in `integrations/shared/capture-support.mjs`, in UTF-16 code units (`String.length`). */
