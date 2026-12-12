@@ -8,19 +8,15 @@
  * Text helpers for a capture that becomes one or more notes: the browser
  * extension's finish step (`plans/browser-extension-2026-11-03.md` §5.5).
  *
- * The piece limit and the `(continued)` title follow `saveWholeSession` in
- * `integrations/shared/capture-support.mjs`: 100,000 characters (its
- * `NOTE_LIMIT`), pieces packed greedily, the boundary separator dropped at a
- * cut, and every piece after the first titled `<title> (continued)`. Their
- * pieces agree only where each plugin entry is one paragraph and none is
- * over the limit: the plugins cut at entries, and hard-cut an oversize one.
+ * `splitLongText` packs paragraphs within a UTF-16 budget supplied by the caller.
+ * The browser extension reserves space for each part's metadata in `buildPieces`.
  */
 
-/** The plugins' `NOTE_LIMIT`, in UTF-16 code units (`String.length`). */
+/** `NOTE_LIMIT` in `integrations/shared/capture-support.mjs`, in UTF-16 code units (`String.length`). */
 export const CAPTURE_PIECE_LIMIT = 100_000;
 
 /**
- * The longest title {@link cleanTitle} and {@link continuedTitle} return.
+ * The longest title {@link cleanTitle} returns, in UTF-16 units.
  * `mcp-api`'s `save_note` takes any length, but `public.note_search_index`
  * cuts a title over 1,000 characters, Kin chat's `ChatRewritePayloadSchema`
  * caps a title at 500, and the bounded note reads
@@ -234,21 +230,6 @@ export function splitLongText(text: string, limit = CAPTURE_PIECE_LIMIT): string
   for (const atom of paragraphAtoms(text, limit)) place(atom);
   if (current !== null) pieces.push(current);
   return pieces.filter((piece) => piece.trim());
-}
-
-const CONTINUED = ' (continued)';
-
-/**
- * The title of piece `index` (0-based) of a split capture, as the plugins name
- * it: piece 0 keeps `title`, and every later piece is `<title> (continued)`,
- * or `(continued)` alone when `title` is blank. The result is at most
- * {@link CAPTURE_TITLE_MAX_CHARS}: `title` is cut, never between a surrogate
- * pair's halves, so that it and any suffix fit.
- */
-export function continuedTitle(title: string, index: number): string {
-  if (index <= 0) return capTitle(title, CAPTURE_TITLE_MAX_CHARS);
-  const base = capTitle(title, CAPTURE_TITLE_MAX_CHARS - CONTINUED.length);
-  return base.trim() ? `${base}${CONTINUED}` : CONTINUED.trimStart();
 }
 
 /** A lone surrogate half (with the `u` flag, a paired half is part of one code point). */
