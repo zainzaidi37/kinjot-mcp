@@ -62,6 +62,22 @@ export type AdminAnalyticsRequest = z.infer<typeof AdminAnalyticsRequestSchema>;
 
 const usageCount = z.object({ in_range: count, previous: count, accounts: count });
 
+/**
+ * What the Encrypted space holds, for every account or for one: rows and
+ * stored bytes, from `public.admin_vault_accounts`. An item is a note, a
+ * folder, a tag or a link, and the server cannot tell which, so items are never
+ * added to notes. `bytes.captures` includes used captures the server has not
+ * emptied yet. `previous` is the spaces a reset replaced, counted apart; its
+ * bytes are items, versions and captures together.
+ */
+const encryptedHoldings = {
+  items: count,
+  versions: count,
+  captures_waiting: count,
+  bytes: z.object({ items: count, versions: count, captures: count }),
+  previous: z.object({ spaces: count, items: count, bytes: count }),
+};
+
 export const AdminAnalyticsProductSchema = z.object({
   internal: z.object({ accounts: count, excluded: z.boolean() }),
   users: z.object({
@@ -71,10 +87,11 @@ export const AdminAnalyticsProductSchema = z.object({
     signups_by_day: AdminAnalyticsDaySeriesSchema,
   }),
   /**
-   * Activity is a union of last-write timestamps (`notes.updated_at`,
-   * `api_keys.last_used_at`, `auth.users.last_sign_in_at`) and true event
-   * timestamps. Only the latest value of each survives, so **past days
-   * undercount** and the UI says so under the chart.
+   * Activity is a union of last-write timestamps (`notes.updated_at`, an
+   * Encrypted item's last write, `api_keys.last_used_at`,
+   * `auth.users.last_sign_in_at`) and true event timestamps. Only the latest
+   * value of each survives, so **past days undercount** and the UI says so
+   * under the chart.
    *
    * `by_day`, `wau`, `mau` and the cohort grid also count presence: a day a
    * person signed in or had the app open, from Supabase Auth's log and
@@ -92,6 +109,7 @@ export const AdminAnalyticsProductSchema = z.object({
     in_range: count,
     acted_in_range: count,
   }),
+  /** Regular notes only: the server cannot count the notes of an Encrypted space. */
   notes: z.object({
     live: count,
     trashed: count,
@@ -124,6 +142,7 @@ export const AdminAnalyticsProductSchema = z.object({
   /** All-time, monotonically narrowing: each step is a subset of the one before it. */
   funnel: z.object({
     signed_up: count,
+    /** Saved something: a Regular note, or a row or a sealed capture in the Encrypted space. */
     created_note: count,
     connected_agent: count,
     asked_recall: count,
@@ -173,11 +192,26 @@ export const AdminAnalyticsProductSchema = z.object({
     ),
   }),
   usage: z.object({
+    /** Agent saves into Regular; `sealed_captures` are those into the Encrypted space. */
     agent_captures: usageCount,
+    sealed_captures: usageCount,
     agent_edits: usageCount,
     agent_appends: usageCount,
     inbox_messages: usageCount,
     reminders: usageCount,
+  }),
+  encrypted: z.object({
+    /** Accounts that have a space, and those that made their first one in the range. */
+    accounts: count,
+    new_in_range: count,
+    /** Accounts whose agents' captures go there. */
+    agents_save_here: count,
+    ...encryptedHoldings,
+    /**
+     * The five accounts that store most, by account id so that the page can
+     * open one. `bytes` is the live space and `previous_bytes` the replaced ones.
+     */
+    largest: z.array(z.object({ user_id: z.guid(), bytes: count, previous_bytes: count })).max(5),
   }),
   health: z.object({
     embedding_pending: count,
@@ -475,7 +509,14 @@ export const AdminUserDetailSchema = AdminUserRowSchema.extend({
       resumes_at: isoInstant.nullable(),
     })
     .optional(),
-  activity_by_day: z.array(z.object({ date: isoDate, notes: count, recalls: count, tidy: count })),
+  /** `encrypted_rows`: items first saved and sealed captures that arrived that day. */
+  activity_by_day: z.array(
+    z.object({ date: isoDate, notes: count, recalls: count, tidy: count, encrypted_rows: count }),
+  ),
+  /** Null for an account that never had an Encrypted space; `since` is its first one. */
+  encrypted: z
+    .object({ since: isoInstant, agents_save_here: z.boolean(), ...encryptedHoldings })
+    .nullable(),
 });
 export type AdminUserDetail = z.infer<typeof AdminUserDetailSchema>;
 
