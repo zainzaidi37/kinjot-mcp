@@ -73,10 +73,20 @@ export const EXTENSION_OWNER_REF_PATTERN = /^v1:[0-9a-f]{64}$/;
 
 const ownerRef = /* @__PURE__ */ (() => z.string().regex(EXTENSION_OWNER_REF_PATTERN))();
 
+/**
+ * What a request may say about its sender (`docs/contracts/encrypted-space-capture.md`
+ * §3): the package and its version, and the seal formats it knows. The server
+ * refuses nothing for them.
+ */
+const sender = /* @__PURE__ */ (() => ({
+  client: z.string().min(1).max(64).optional(),
+  seals: z.array(z.number().int()).optional(),
+}))();
+
 /** The params each action takes, without `action`. */
 export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
   ({
-    key_info: z.object({}),
+    key_info: z.object(sender),
     save_note: z.object({
       id: z.guid(),
       title: z.string(),
@@ -84,6 +94,7 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
       tags: z.array(z.string()).optional(),
       folder: z.string().optional(),
       source: z.literal('mcp'),
+      ...sender,
     }),
     save_clip: z.object({
       expected_owner_ref: ownerRef,
@@ -92,6 +103,7 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
       title: z.string(),
       body: z.string(),
       tags: z.array(z.string()),
+      ...sender,
     }),
     list_recent_notes: z.object({ limit: z.number().optional() }),
     search_notes: z.object({ query: z.string().min(1).max(1000) }),
@@ -104,7 +116,7 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
     }),
     append_note: z.intersection(
       noteReference,
-      z.object({ text: z.string().min(1), source: z.literal('mcp').optional() }),
+      z.object({ text: z.string().min(1), source: z.literal('mcp').optional(), ...sender }),
     ),
     list_folders: z.object({}),
     list_tags: z.object({}),
@@ -116,9 +128,18 @@ export const EXTENSION_REQUEST_SCHEMAS = /* @__PURE__ */ (() =>
     revoke_key: z.object({}),
   }) satisfies Record<ExtensionAction, z.ZodType>)();
 
+/**
+ * Where the account's captures go (`docs/contracts/encrypted-space-capture.md`
+ * §1), kept as it came. `.catch(undefined)`, which the hints beside it use,
+ * would turn a `capture` this version cannot read into a missing one, and
+ * missing means Regular: a reader asks first whether the member is there.
+ */
+const capture = /* @__PURE__ */ (() => z.unknown().optional())();
+
 const saveResponse = /* @__PURE__ */ (() =>
   z.object({
     ai_excluded: z.unknown().optional(),
+    capture,
     note: z.object({
       id: z.string(),
       short_id: z.number().int().nullable().optional(),
@@ -145,6 +166,7 @@ export const EXTENSION_RESPONSE_SCHEMAS = /* @__PURE__ */ (() =>
       name: z.string().optional().catch(undefined),
       account: z.string().optional().catch(undefined),
       pro: z.boolean().optional().catch(undefined),
+      capture,
     }),
     save_note: saveResponse,
     save_clip: saveResponse.extend({
@@ -204,6 +226,7 @@ export const EXTENSION_RESPONSE_SCHEMAS = /* @__PURE__ */ (() =>
     }),
     append_note: z.object({
       snapshot_skipped: z.literal(true).optional().catch(undefined),
+      capture,
       note: z.object({
         id: z.string(),
         short_id: z.number().int().nullable().optional(),
@@ -275,11 +298,20 @@ export const EXTENSION_ERROR_CODES = [
 ] as const;
 export type ExtensionErrorCode = (typeof EXTENSION_ERROR_CODES)[number];
 
+/**
+ * The `reason` of a `key_access` refusal of a plain save, for an account whose
+ * captures go to its Encrypted space. Nothing was stored.
+ */
+export const SEALED_CAPTURE_REQUIRED = 'sealed_capture_required';
+
 /** Every non-2xx body. Many refusals carry no `code`; an unknown one parses. */
 export const ExtensionErrorSchema = /* @__PURE__ */ (() =>
   z.object({
     error: z.string(),
     code: z.string().optional(),
+    /** With `key_access`: {@link SEALED_CAPTURE_REQUIRED}, or absent for the key's level. */
+    reason: z.string().optional().catch(undefined),
+    capture,
   }))();
 export type ExtensionError = z.infer<typeof ExtensionErrorSchema>;
 
