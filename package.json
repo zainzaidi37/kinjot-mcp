@@ -1,6 +1,6 @@
 {
   "name": "kinjot",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "mcpName": "io.github.zainzaidi37/kinjot",
   "packageManager": "pnpm@12.16.1",
   "description": "Kinjot MCP server and CLI: save, search and fetch Markdown notes from Claude Code and Codex",

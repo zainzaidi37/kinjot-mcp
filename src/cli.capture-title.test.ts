@@ -86,6 +86,7 @@ it.skipIf(!MONOREPO)(
       'fetch',
       vi.fn(async (_url: unknown, init: RequestInit) => {
         const request = JSON.parse(String(init.body)) as { action: string; title?: string };
+        if (request.action === 'key_info') return Response.json({ access: 'full' });
         bodies.push(request);
         return new Response(
           JSON.stringify({

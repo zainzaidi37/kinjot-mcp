@@ -19,7 +19,11 @@ it('K1: stdio advertises only the resolved account key access', async () => {
   const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     expect(url).toBe(apiUrl);
     expect((init?.headers as Record<string, string>).authorization).toBe(`Bearer ${apiKey}`);
-    expect(JSON.parse(String(init?.body))).toEqual({ action: 'key_info' });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      action: 'key_info',
+      client: expect.stringMatching(/^kinjot\/\d+\.\d+\.\d+$/) as string,
+      seals: [1],
+    });
     return new Response(JSON.stringify({ access: 'read_create' }), {
       headers: { 'content-type': 'application/json' },
     });

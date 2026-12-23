@@ -10,7 +10,9 @@ dependency. CI re-runs the generator and fails on any difference, so editing
 anything here is always the wrong fix: change the source module instead.
 
 The emitted set is the transitive closure of relative imports from core's public
-barrel (`index.ts`) — tests and test-only modules are reached by nothing and so
+barrel (`index.ts`) and, for the Encrypted space's captures, from
+`vault/seal.ts`, the sealing half, and `vault/capture-wire.ts`, the client's
+rules — tests and test-only modules are reached by nothing and so
 are never vendored. This set, including the `fixtures/local-pointer/` copy, is
 allow-listed in `packages/core/scripts/mcp-vendor-allowlist.json`. The generator
 refuses unlisted files and stale entries before writing. Listing a file publishes

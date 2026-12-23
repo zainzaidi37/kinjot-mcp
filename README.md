@@ -131,10 +131,32 @@ Due dates resolve against your computer's date. A backend too old for it says
 it does not list tasks yet.
 
 `kinjot add "Title" --id <uuid>` saves with a caller-supplied note ID; the
-ID may also appear before the title. `kinjot append A10 --no-snapshot` asks a
+ID may also appear before the title. `--batch-id <uuid>` on `add` and `append`
+names one save, so that running the same command again after exit code 6 stores
+it at most once. `kinjot append A10 --no-snapshot` asks a
 supported backend to follow the library's history setting instead of forcing
 a history copy. `kinjot get A10 --json` prints one JSON object with the exact
 stored body, with terminal controls escaped.
+
+### When your account saves to its Encrypted space
+
+Kinjot asks where your account saves and follows it. For an account whose agents
+save to the Encrypted space, `add`, `jot` and an `append` to a full ID are
+sealed on this machine before they are sent, and nothing here can read, search or
+edit them afterwards. Add to such a note with the full ID from its reply. An
+`append` to a label or an ID prefix, and every edit, go to that Regular note.
+Image uploads are refused.
+
+`append` also takes `--title`, `--tags` and `--folder`. They count only when the
+append is sealed. An append to a Regular note leaves its title, tags and folder
+as they are.
+
+`kinjot where` asks Kinjot and prints where saves go and the fingerprint of the
+key they are sealed to, which you can compare with Settings. This machine
+remembers the answer in its config folder, without the API key or any text.
+`kinjot where --forget` drops it.
+
+### More about the commands
 
 `notify` reads detail from piped stdin if `--detail` is absent. `--input-json` reads
 `{"title":"...","detail":"..."}` from stdin and takes no title argument, so
@@ -150,14 +172,16 @@ The MCP tool always asks the server.
 
 CLI exit codes:
 
-| Code | Meaning                                                                                                  |
-| ---- | -------------------------------------------------------------------------------------------------------- |
-| 0    | Done.                                                                                                    |
-| 1    | Ambiguous request failure, including network, timeout, 5xx, 401 or 429.                                  |
-| 2    | Usage error or definite Inbox refusal, including access off or ambiguous ID.                             |
-| 3    | The note or Inbox item was definitely not found.                                                         |
-| 4    | Unavailable for this library or backend (also recall with no AI provider keys), or the key lacks access. |
-| 5    | The append succeeded, but the backend kept a history copy despite `--no-snapshot`.                       |
+| Code | Meaning                                                                                                   |
+| ---- | --------------------------------------------------------------------------------------------------------- |
+| 0    | Done.                                                                                                     |
+| 1    | Ambiguous request failure, including network, timeout, 5xx, 401 or 429.                                   |
+| 2    | Usage error or definite Inbox refusal, including access off or ambiguous ID.                              |
+| 3    | The note or Inbox item was definitely not found.                                                          |
+| 4    | Unavailable for this library or backend (also recall with no AI provider keys), or the key lacks access.  |
+| 5    | The append succeeded, but the backend kept a history copy despite `--no-snapshot`.                        |
+| 6    | `add` or `append` with `--batch-id`: not stored, or not known. Run the same command again later.          |
+| 7    | `add` or `append`: nothing was sent until you act (update Kinjot, choose where agents save, fix the key). |
 
 Without a global install, put `npx` in front of any command, for example
 `npx kinjot recent`. For kinjot.com, `npx kinjot key` saves the key the same way.
@@ -237,7 +261,8 @@ refuses to send the saved key.
   - `init-selfhost` reads it as your project's endpoint. `kinjot key` and
     `kinjot init` never send a key to it: set to anything but the hosted
     default without `--api-url`, they refuse and send nothing.
-- `KINJOT_CONFIG_DIR`: where `kinjot key` saves its config (default `~/.kinjot`).
+- `KINJOT_CONFIG_DIR`: where `kinjot key` saves its config and Kinjot remembers
+  where your account saves (default `~/.kinjot`).
 
 ## Security
 

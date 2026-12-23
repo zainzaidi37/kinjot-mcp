@@ -4,6 +4,8 @@
 // to the wrong place from inside an agent session.
 
 import { NotesApi } from './api.js';
+import { FileCaptureMemory } from './capture-memory.js';
+import type { SealedSave } from './capture-save.js';
 import type {
   AppendNoteInput,
   EditedNote,
@@ -26,7 +28,8 @@ import type {
   OpenTasksInput,
   OpenTasksResult,
 } from './api.js';
-import { resolveConfig } from './config.js';
+import { resolveConfig, type Config } from './config.js';
+import { configDir } from './configFile.js';
 import { openLocalLibrary } from './local/library.js';
 import { LocalModeError } from './local/runtime.js';
 import { saveNoteLocally } from './local/save-note.js';
@@ -44,7 +47,9 @@ export interface JotBackend {
   inboxResolve(input: InboxResolveInput): Promise<InboxResolveResult>;
   saveNote(input: SaveNoteInput): Promise<SavedNote>;
   editNote(input: EditNoteInput): Promise<EditedNote>;
-  appendNote(input: AppendNoteInput): Promise<EditedNote>;
+  appendNote(input: AppendNoteInput): Promise<EditedNote | SealedSave>;
+  /** Captures go to the Encrypted space, as far as this machine remembers: no request. */
+  savesToEncrypted(): boolean;
   searchNotes(query: string): Promise<SearchResult>;
   recallNotes(query: string): Promise<RecallMatch[]>;
   getNote(id: string): Promise<FullNote>;
@@ -126,6 +131,10 @@ export class LocalBackend implements JotBackend {
     throw notInLocalMode('appending to a note');
   }
 
+  savesToEncrypted(): boolean {
+    return false;
+  }
+
   async searchNotes(): Promise<SearchResult> {
     throw notInLocalMode('search');
   }
@@ -181,12 +190,23 @@ export function serveBackend(
     saveNote: (input) => resolve().backend.saveNote(input),
     editNote: (input) => resolve().backend.editNote(input),
     appendNote: (input) => resolve().backend.appendNote(input),
+    savesToEncrypted: () => resolve().backend.savesToEncrypted(),
     searchNotes: (query) => resolve().backend.searchNotes(query),
     recallNotes: (query) => resolve().backend.recallNotes(query),
     getNote: (id) => resolve().backend.getNote(id),
     listRecentNotes: (limit) => resolve().backend.listRecentNotes(limit),
     listOpenTasks: (input) => resolve().backend.listOpenTasks(input),
   };
+}
+
+/** The API client of an account, with what this machine remembers about where its saves go. */
+export function accountApi(
+  config: Config,
+  env: Record<string, string | undefined> = process.env,
+): NotesApi {
+  return new NotesApi(config, undefined, {
+    memory: new FileCaptureMemory(configDir(env), config),
+  });
 }
 
 export interface ResolvedBackend {
@@ -198,7 +218,7 @@ export interface ResolvedBackend {
 export function resolveBackend(
   env: Record<string, string | undefined> = process.env,
   makeApi: (env: Record<string, string | undefined>) => NotesApi = (e) =>
-    new NotesApi(resolveConfig(e)),
+    accountApi(resolveConfig(e), e),
 ): ResolvedBackend {
   const resolution = resolveMode(env);
   if (resolution.mode === 'local') {

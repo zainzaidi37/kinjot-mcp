@@ -19,6 +19,16 @@ function jsonResponse(status: number, body: unknown): Response {
   });
 }
 
+/** Answers `key_info` as a server without `capture` does, and gives every other request to `next`. */
+function regularServer(next: (url: unknown, init: RequestInit) => Promise<Response>): typeof fetch {
+  return (async (url: unknown, init: RequestInit) =>
+    (JSON.parse(String(init.body)) as { action: string }).action === 'key_info'
+      ? jsonResponse(200, { access: 'full' })
+      : next(url, init)) as typeof fetch;
+}
+
+const CLIENT = expect.stringMatching(/^kinjot\/\d+\.\d+\.\d+$/) as string;
+
 type RegisteredTool = {
   description: string;
   // What the SDK validates a tools/call against before the handler runs. The
@@ -184,7 +194,7 @@ describe('NotesApi.saveNote', () => {
       const requests: string[] = [];
       const api = new NotesApi(
         { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
-        async (_, init) => {
+        regularServer(async (_, init) => {
           const payload = String(init?.body);
           requests.push(payload);
           const { id, title } = JSON.parse(payload) as { id: string; title: string };
@@ -196,7 +206,7 @@ describe('NotesApi.saveNote', () => {
             return jsonResponse(status, { error: 'bad gateway' });
           }
           return jsonResponse(200, { note: { id, title, created_at: '2026-12-01T00:00:00Z' } });
-        },
+        }),
       );
 
       const saved = await api.saveNote({
@@ -233,10 +243,7 @@ describe('buildServer', () => {
         jsonResponse(200, { note: { id: 'n1', title: 'Deploy notes', created_at: 'now' } }),
       );
       const server = buildServer(
-        new NotesApi(
-          { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
-          fetchMock as unknown as typeof fetch,
-        ),
+        new NotesApi({ apiUrl: 'https://api.example', apiKey: GOOD_KEY }, regularServer(fetchMock)),
         '0.0.0-test',
         { repoTag: 'my-repo' },
       );
@@ -251,6 +258,8 @@ describe('buildServer', () => {
       );
       expect(body).toEqual({
         action: 'save_note',
+        client: CLIENT,
+        seals: [1],
         id: '11111111-1111-4111-8111-111111111111',
         title: 'Deploy notes',
         body: 'Fix the proxy',
@@ -296,6 +305,7 @@ describe('buildServer', () => {
     );
     expect(body).toEqual({
       action: 'edit_note',
+      client: CLIENT,
       short_id: 1,
       old_string: 'before',
       new_string: 'after',
@@ -320,10 +330,7 @@ describe('buildServer', () => {
         : jsonResponse(200, { note: { id: 'n1', short_id: 1, title: 't', updated_at: 'now' } });
     });
     const server = buildServer(
-      new NotesApi(
-        { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
-        fetchMock as unknown as typeof fetch,
-      ),
+      new NotesApi({ apiUrl: 'https://api.example', apiKey: GOOD_KEY }, regularServer(fetchMock)),
       '0.0.0-test',
       { repoTag: null },
     );
@@ -375,6 +382,10 @@ describe('buildServer', () => {
     const body = JSON.parse(
       (fetchMock.mock.calls[0]! as unknown as [string, RequestInit])[1].body as string,
     );
-    expect(body).toEqual({ action: 'search_notes', query: 'nginx proxy failure' });
+    expect(body).toEqual({
+      action: 'search_notes',
+      client: CLIENT,
+      query: 'nginx proxy failure',
+    });
   });
 });

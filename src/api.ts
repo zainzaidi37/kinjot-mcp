@@ -2,6 +2,16 @@ import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import { wireSchemas } from './wire.js';
 import { DEFAULT_API_URL, type Config } from './config.js';
+import { ProcessCaptureMemory, type CaptureMemory } from './capture-memory.js';
+import { CaptureSaver, type PlainResult, type SealedSave, type Surface } from './capture-save.js';
+import {
+  readCapture,
+  SEAL_FORMATS,
+  sealedCaptureRequired,
+  type Reply,
+  type Verdict,
+} from './core/vault/capture-wire.js';
+import { CLIENT } from './version.js';
 import { normalizeTag, normalizeTags } from './tagging.js';
 import { parseNoteLabel } from './core/note-label.js';
 import { isUuidShapeAnyCase } from './uuid.js';
@@ -62,6 +72,8 @@ export interface RecallMatch {
 
 export interface SaveNoteInput {
   id?: string;
+  /** Names this save on every try, so the same one again is stored at most once. */
+  batchId?: string;
   title: string;
   body: string;
   tags?: string[];
@@ -71,7 +83,7 @@ export interface SaveNoteInput {
   vocabularyOwner?: string;
 }
 
-export type SavedNote = SavedNoteDetails | RecoveredSave;
+export type SavedNote = SavedNoteDetails | RecoveredSave | SealedSave;
 
 interface SavedNoteDetails {
   aiExcluded?: boolean;
@@ -106,6 +118,15 @@ export interface AppendNoteInput {
   id: string;
   text: string;
   snapshot?: false;
+  /** As `SaveNoteInput.batchId`, for a sealed append; a plain one has no id of its own. */
+  batchId?: string;
+  /**
+   * For a sealed append only, where a device may have to make the note. A plain
+   * append changes no title, tag or folder.
+   */
+  title?: string;
+  tags?: string[];
+  folder?: string;
   source?: 'mcp' | 'cli';
 }
 
@@ -293,11 +314,33 @@ function isUncertainSave(error: unknown): boolean {
 }
 
 export class NotesApi {
+  private readonly memory: CaptureMemory;
+  private readonly saver: CaptureSaver;
+
   constructor(
     private readonly config: Config,
     private readonly fetchImpl: typeof fetch = fetch,
-    private readonly options: { deadlineMs?: number } = {},
-  ) {}
+    private readonly options: { deadlineMs?: number; memory?: CaptureMemory } = {},
+  ) {
+    this.memory = options.memory ?? new ProcessCaptureMemory();
+    this.saver = new CaptureSaver(this.memory, {
+      send: async (action, params, deadlineMs) => {
+        try {
+          return await this.request(
+            action,
+            params,
+            Math.min(this.options.deadlineMs ?? deadlineMs, deadlineMs),
+            true,
+          );
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          // A refusal whose body stalled is still that refusal.
+          return error.status === 0 ? null : { status: error.status, body: undefined };
+        }
+      },
+      rejectedKey: () => this.rejectedKey(),
+    });
+  }
 
   private vocabularyOwner(): string {
     return createHash('sha256')
@@ -305,8 +348,28 @@ export class NotesApi {
       .digest('hex');
   }
 
-  keyDetails(deadlineMs?: number) {
-    return this.call('key_info', wireSchemas.key_info, {}, deadlineMs);
+  async keyDetails(deadlineMs?: number) {
+    return (await this.askWhere(deadlineMs)).details;
+  }
+
+  /** `key_info`, applied to what this machine remembers about where saves go. */
+  async askWhere(
+    deadlineMs?: number,
+  ): Promise<{ details: z.infer<typeof wireSchemas.key_info>; verdict: Verdict }> {
+    const asked = this.memory.read();
+    const reply = await this.request('key_info', {}, deadlineMs);
+    const details = this.interpret('key_info', wireSchemas.key_info, reply);
+    const verdict = this.memory.take(asked, {
+      reading: readCapture(reply.body),
+      from: 'key_info',
+      access: details.access,
+    });
+    return { details, verdict };
+  }
+
+  /** What this machine remembers, with no request. */
+  savesToEncrypted(): boolean {
+    return this.memory.read().capture?.space === 'encrypted';
   }
 
   async keyInfo(deadlineMs?: number): Promise<ApiKeyAccess> {
@@ -317,12 +380,20 @@ export class NotesApi {
     const file = await readImageFile(input.path);
     const sanitized = sanitizeImageForUpload(file.bytes);
     if (!sanitized.ok) throw new Error(sanitized.message);
+    if (!(await this.saver.savesToRegular())) throw noImages();
     let grant;
     try {
-      grant = await this.call('image_upload', wireSchemas.image_upload, {
+      const asked = this.memory.read();
+      const reply = await this.request('image_upload', {
         ext: sanitized.ext,
         bytes: sanitized.bytes.byteLength,
       });
+      const refused = sealedCaptureRequired(reply);
+      if (refused) {
+        this.memory.take(asked, { reading: refused, from: 'refusal', access: null });
+        throw noImages();
+      }
+      grant = this.interpret('image_upload', wireSchemas.image_upload, reply);
     } catch (error) {
       if (error instanceof ApiError && error.status === 400 && error.message === 'unknown action') {
         throw new ApiError(
@@ -404,49 +475,86 @@ export class NotesApi {
     const vocabularyOwner = this.vocabularyOwner();
     const vocabulary = input.vocabularyOwner === vocabularyOwner ? input.vocabulary : undefined;
     const tags = input.tags ? normalizeTags(input.tags, vocabulary) : [];
+    const surface: Surface = input.source ?? 'mcp';
+    const batchId = input.batchId?.toLowerCase() ?? crypto.randomUUID();
     const params = {
-      id: suppliedId?.toLowerCase() ?? crypto.randomUUID(),
+      // The batch's own id when the caller names no note, so that the same
+      // batch again names the same note.
+      id: suppliedId?.toLowerCase() ?? batchId,
       title: input.title,
       body: input.body,
       // Normalized here, the single choke point, so the CLI and the MCP
       // tool can't disagree on tag hygiene.
       tags: input.tags ? tags : undefined,
       folder: input.folder,
-      source: input.source ?? 'mcp',
+      source: surface,
     };
-    const save = async (deadlineMs?: number) => {
-      const response = await this.call('save_note', wireSchemas.save_note, params, deadlineMs, {
-        preserveRefusalStatus: suppliedId === undefined,
-      });
+    const send = async (deadlineMs?: number): Promise<PlainResult<SavedNote>> => {
+      const reply = await this.request('save_note', params, deadlineMs, suppliedId === undefined);
+      const refused = sealedCaptureRequired(reply);
+      if (refused) return { refused };
+      const response = this.interpret('save_note', wireSchemas.save_note, reply);
       return {
-        ...response.note,
-        tags,
-        existingTags: response.existing_tags,
-        vocabularyOwner,
-        aiExcluded: response.ai_excluded === true,
+        value: {
+          ...response.note,
+          tags,
+          existingTags: response.existing_tags,
+          vocabularyOwner,
+          aiExcluded: response.ai_excluded === true,
+        },
+        answer: reply.body,
       };
     };
-    if (suppliedId !== undefined) return save();
+    const recovered = (error: unknown): PlainResult<SavedNote> | null =>
+      error instanceof ApiError && error.status === 409 && error.kind === 'note_id_conflict'
+        ? { value: { id: params.id, recovered: true }, answer: undefined }
+        : null;
+    const plain = async (mayRepeat: () => boolean): Promise<PlainResult<SavedNote>> => {
+      if (suppliedId !== undefined) return send();
 
-    const deadline = this.options.deadlineMs ?? REQUEST_DEADLINE_MS;
-    try {
-      return await save(Math.min(deadline, REQUEST_DEADLINE_MS));
-    } catch (error) {
-      if (!isUncertainSave(error)) throw error;
-    }
-    try {
-      return await save(Math.min(deadline, SAVE_RETRY_DEADLINE_MS));
-    } catch (error) {
-      const { id, source } = params;
-      if (error instanceof ApiError && error.status === 409 && error.kind === 'note_id_conflict') {
-        return { id, recovered: true };
+      const deadline = this.options.deadlineMs ?? REQUEST_DEADLINE_MS;
+      try {
+        return await send(Math.min(deadline, REQUEST_DEADLINE_MS));
+      } catch (error) {
+        // An id drawn at random for this batch is taken only by this batch.
+        const landed = input.batchId === undefined ? null : recovered(error);
+        if (landed) return landed;
+        if (!isUncertainSave(error)) throw error;
       }
+      try {
+        if (mayRepeat()) {
+          const asked = this.memory.read();
+          const second = await send(Math.min(deadline, SAVE_RETRY_DEADLINE_MS));
+          if ('value' in second) return second;
+          // Refused now, but the first try may be stored: sealing it could store it twice.
+          this.memory.take(asked, { reading: second.refused, from: 'refusal', access: null });
+        }
+      } catch (error) {
+        const landed = recovered(error);
+        if (landed) return landed;
+      }
+      const { id, source } = params;
       const check = source === 'cli' ? 'kinjot get' : 'get_jot';
       throw new ApiError(
         0,
         `The save may have landed (id ${id}). Check with ${check} ${id.slice(0, 8)} before saving again.`,
       );
-    }
+    };
+    return this.saver.save({
+      plain,
+      part: {
+        op: 'create',
+        noteId: params.id,
+        title: params.title,
+        text: params.body,
+        tags: params.tags,
+        folder: params.folder,
+        snapshot: true,
+      },
+      batchId,
+      batchIdGiven: input.batchId !== undefined,
+      surface,
+    });
   }
 
   async listRecentNotes(limit = 10): Promise<SearchHit[]> {
@@ -526,21 +634,66 @@ export class NotesApi {
     }
   }
 
-  async appendNote(input: AppendNoteInput): Promise<EditedNote> {
-    const shortId = parseNoteLabel(input.id.trim());
-    try {
-      const result = await this.call('append_note', wireSchemas.append_note, {
-        ...(shortId === null ? { id: input.id } : { short_id: shortId }),
-        text: input.text,
-        snapshot: input.snapshot,
-        source: input.source ?? 'mcp',
+  async appendNote(input: AppendNoteInput): Promise<EditedNote | SealedSave> {
+    const reference = input.id.trim();
+    const shortId = parseNoteLabel(reference);
+    const surface: Surface = input.source ?? 'mcp';
+    const plain = async (): Promise<PlainResult<EditedNote>> => {
+      try {
+        const reply = await this.request('append_note', {
+          ...(shortId === null ? { id: input.id } : { short_id: shortId }),
+          text: input.text,
+          snapshot: input.snapshot,
+          source: surface,
+        });
+        const refused = sealedCaptureRequired(reply);
+        if (refused) return { refused };
+        const result = this.interpret('append_note', wireSchemas.append_note, reply);
+        return {
+          value:
+            result.snapshot_skipped === true
+              ? { ...result.note, snapshot_skipped: true }
+              : result.note,
+          answer: reply.body,
+        };
+      } catch (error) {
+        throw this.agentEditError(error);
+      }
+    };
+    // A label or an id prefix names a Regular note, so it goes there.
+    if (!isUuidShapeAnyCase(reference)) {
+      const asked = this.memory.read();
+      const result = await plain();
+      if ('refused' in result) {
+        this.memory.take(asked, { reading: result.refused, from: 'refusal', access: null });
+        throw new ApiError(
+          403,
+          'Kinjot refused this append: this account saves to its Encrypted space.',
+          'key_access',
+        );
+      }
+      this.memory.take(asked, {
+        reading: readCapture(result.answer),
+        from: 'save',
+        access: null,
       });
-      return result.snapshot_skipped === true
-        ? { ...result.note, snapshot_skipped: true }
-        : result.note;
-    } catch (error) {
-      throw this.agentEditError(error);
+      return result.value;
     }
+    return this.saver.save({
+      plain,
+      part: {
+        op: 'append',
+        noteId: reference.toLowerCase(),
+        title: input.title,
+        text: input.text,
+        tags: input.tags && normalizeTags(input.tags),
+        folder: input.folder,
+        snapshot: input.snapshot !== false,
+      },
+      batchId: input.batchId?.toLowerCase() ?? crypto.randomUUID(),
+      batchIdGiven: input.batchId !== undefined,
+      surface,
+    });
   }
 
   private agentEditError(error: unknown): unknown {
@@ -571,9 +724,17 @@ export class NotesApi {
     action: string,
     schema: z.ZodType<T>,
     params: Record<string, unknown>,
-    deadlineMs = this.options.deadlineMs ?? REQUEST_DEADLINE_MS,
-    { preserveRefusalStatus = false } = {},
   ): Promise<T> {
+    return this.interpret(action, schema, await this.request(action, params));
+  }
+
+  /** One request and its whole answer, whatever the status; throws when there is none. */
+  private async request(
+    action: string,
+    params: Record<string, unknown>,
+    deadlineMs = this.options.deadlineMs ?? REQUEST_DEADLINE_MS,
+    preserveRefusalStatus = false,
+  ): Promise<Reply> {
     const controller = new AbortController();
     const signal = controller.signal;
     let refusalStatus: number | undefined;
@@ -590,7 +751,7 @@ export class NotesApi {
       onAbort = () => reject(timeoutError());
       signal.addEventListener('abort', onAbort, { once: true });
     });
-    const operation = async (): Promise<T> => {
+    const operation = async (): Promise<Reply> => {
       let response: Response;
       try {
         response = await this.fetchImpl(this.config.apiUrl, {
@@ -599,8 +760,15 @@ export class NotesApi {
             'content-type': 'application/json',
             authorization: `Bearer ${this.config.apiKey}`,
           },
-          body: JSON.stringify({ action, ...params }),
+          body: JSON.stringify({
+            action,
+            client: CLIENT,
+            ...(SEALING_ACTIONS.has(action) ? { seals: SEAL_FORMATS } : {}),
+            ...params,
+          }),
           signal,
+          // A redirect would carry the text to another address: it is no answer.
+          redirect: 'error',
         });
       } catch (cause) {
         if (signal.aborted) throw timeoutError();
@@ -611,69 +779,9 @@ export class NotesApi {
       if (preserveRefusalStatus && response.status >= 400 && response.status < 500) {
         refusalStatus = response.status;
       }
-      const body = (await response.json().catch(() => null)) as {
-        error?: string;
-        code?: string;
-        missing?: unknown;
-      } | null;
+      const body: unknown = await response.json().catch(() => null);
       if (signal.aborted) throw timeoutError();
-      if (!response.ok) {
-        const knownKind =
-          typeof body?.code === 'string'
-            ? API_ERROR_KINDS.find((kind) => kind === body.code)
-            : undefined;
-        if (response.status === 401) {
-          throw new ApiError(
-            401,
-            'API key was rejected — it may have been revoked. Create a new one in Settings → Agent connections.' +
-              (this.config.apiUrl === DEFAULT_API_URL
-                ? ' If this key is from a self-hosted Kinjot, run `npx kinjot init-selfhost` instead.'
-                : ''),
-            knownKind,
-          );
-        }
-        if (knownKind === 'ai_configuration_missing') {
-          throw new ApiError(
-            response.status,
-            aiConfigurationMissingMessage(body?.missing),
-            knownKind,
-          );
-        }
-        if (typeof body?.code === 'string') {
-          throw new ApiError(
-            response.status,
-            typeof body.error === 'string'
-              ? body.error
-              : response.status === 429
-                ? 'rate limit hit (60 writes/min per key); wait a minute and retry.'
-                : `request failed with ${response.status}`,
-            knownKind,
-          );
-        }
-        if (response.status === 429) {
-          throw new ApiError(
-            429,
-            'rate limit hit (60 writes/min per key); wait a minute and retry.',
-          );
-        }
-        throw new ApiError(
-          response.status,
-          body?.error ?? `request failed with ${response.status}`,
-          response.status === 403 && body?.code === 'key_access' ? 'key_access' : undefined,
-        );
-      }
-      const invalidReply = (detail: string) =>
-        new ApiError(
-          response.status,
-          action === 'image_upload'
-            ? 'The server offered an unsafe upload grant.'
-            : `${this.config.apiUrl} answered ${action}: ${detail}. Please update the CLI (npm i -g kinjot) or, on a self-hosted deployment, update the backend.`,
-        );
-      if (body === null) throw invalidReply('no JSON response this version of Kinjot understands');
-      const parsed = schema.safeParse(body);
-      if (!parsed.success)
-        throw invalidReply('a response this version of Kinjot does not understand');
-      return parsed.data;
+      return { status: response.status, body };
     };
     try {
       return await Promise.race([operation(), aborted]);
@@ -682,4 +790,74 @@ export class NotesApi {
       signal.removeEventListener('abort', onAbort!);
     }
   }
+
+  private rejectedKey(kind?: ApiErrorKind): ApiError {
+    return new ApiError(
+      401,
+      'API key was rejected — it may have been revoked. Create a new one in Settings → Agent connections.' +
+        (this.config.apiUrl === DEFAULT_API_URL
+          ? ' If this key is from a self-hosted Kinjot, run `npx kinjot init-selfhost` instead.'
+          : ''),
+      kind,
+    );
+  }
+
+  /** What an answer means to every request but a sealed save and the question before a save. */
+  private interpret<T>(action: string, schema: z.ZodType<T>, reply: Reply): T {
+    const { status } = reply;
+    const body = reply.body as { error?: string; code?: string; missing?: unknown } | null;
+    if (status < 200 || status >= 300) {
+      const knownKind =
+        typeof body?.code === 'string'
+          ? API_ERROR_KINDS.find((kind) => kind === body.code)
+          : undefined;
+      if (status === 401) {
+        throw this.rejectedKey(knownKind);
+      }
+      if (knownKind === 'ai_configuration_missing') {
+        throw new ApiError(status, aiConfigurationMissingMessage(body?.missing), knownKind);
+      }
+      if (typeof body?.code === 'string') {
+        throw new ApiError(
+          status,
+          typeof body.error === 'string'
+            ? body.error
+            : status === 429
+              ? 'rate limit hit (60 writes/min per key); wait a minute and retry.'
+              : `request failed with ${status}`,
+          knownKind,
+        );
+      }
+      if (status === 429) {
+        throw new ApiError(429, 'rate limit hit (60 writes/min per key); wait a minute and retry.');
+      }
+      throw new ApiError(
+        status,
+        body?.error ?? `request failed with ${status}`,
+        status === 403 && body?.code === 'key_access' ? 'key_access' : undefined,
+      );
+    }
+    const invalidReply = (detail: string) =>
+      new ApiError(
+        status,
+        action === 'image_upload'
+          ? 'The server offered an unsafe upload grant.'
+          : `${this.config.apiUrl} answered ${action}: ${detail}. Please update the CLI (npm i -g kinjot) or, on a self-hosted deployment, update the backend.`,
+      );
+    if (body === null) throw invalidReply('no JSON response this version of Kinjot understands');
+    const parsed = schema.safeParse(body);
+    if (!parsed.success)
+      throw invalidReply('a response this version of Kinjot does not understand');
+    return parsed.data;
+  }
+}
+
+const SEALING_ACTIONS = new Set(['key_info', 'save_note', 'append_note', 'vault_capture']);
+
+function noImages(): ApiError {
+  return new ApiError(
+    403,
+    'This account saves to its Encrypted space, which takes no images. Nothing was uploaded.',
+    'unsupported_action',
+  );
 }

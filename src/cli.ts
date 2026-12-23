@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import {
   ApiError,
   KEY_INFO_DEADLINE_MS,
@@ -12,7 +11,7 @@ import {
   type SearchHit,
   type SearchResult,
 } from './api.js';
-import { LocalUnavailableError, resolveBackend } from './backend.js';
+import { accountApi, LocalUnavailableError, resolveBackend, type JotBackend } from './backend.js';
 import {
   API_KEY_PATTERN,
   DEFAULT_API_URL,
@@ -44,16 +43,19 @@ import { isUuidShapeAnyCase } from './uuid.js';
 import { appendTextUsageError } from './append-text.js';
 import { gitContext } from './git-context.js';
 import { cachedMuteState, refreshMute } from './inbox-cache.js';
+import { FileCaptureMemory } from './capture-memory.js';
+import { apiKeyPrefix } from './core/index.js';
+import {
+  CAPTURE_FAULT,
+  CAPTURE_UPDATE,
+  ENCRYPTED_NOT_INCLUDED,
+  SaveStopped,
+  sealedReceipt,
+} from './capture-save.js';
+import { keyFingerprint, type Remembered, type Verdict } from './core/vault/capture-wire.js';
+import { VERSION } from './version.js';
 
-/**
- * The running version comes from package.json so the CLI and MCP initialize
- * handshake (`serverInfo.version`) report the same value. `../package.json`
- * resolves from both `src/cli.ts` and built `dist/cli.js`, each one directory
- * below the package root. npm ships package.json in global installs too.
- */
-export const VERSION: string = (
-  createRequire(import.meta.url)('../package.json') as { version: string }
-).version;
+export { VERSION };
 
 export const HELP = `Kinjot — jot and find notes from the terminal
 
@@ -63,12 +65,13 @@ Installed, every command also answers to the short name kj (kj search <query>).
 
 Usage:
   kinjot add <title> [--body <text>] [--tags a,b] [--folder <name>] [--id <uuid>]
-                                 (body is read from stdin when piped)
+             [--batch-id <uuid>] (body is read from stdin when piped)
   kinjot search <query>
   kinjot recall <query>          semantic search by meaning (Pro on kinjot.com;
                                  self-hosted: the operator's AI provider keys)
   kinjot get <label|id-prefix|uuid> [--json]
   kinjot append <label|id-prefix|uuid> [--text <text>] [--no-snapshot]
+                [--batch-id <uuid>] [--title <text>] [--tags a,b] [--folder <name>]
                                  (text is read from stdin when piped)
   kinjot upload-image <path> [--alt <text>] [--json]
   kinjot recent [n]
@@ -90,11 +93,24 @@ Usage:
   kinjot key [--api-url <url>]
                                  store your API key for this machine (input hidden)
   kinjot use local|account       choose where jots are written on this machine
-  kinjot where                   show which library jots go to, and why
+  kinjot where                   show which library jots go to, and why; for an
+                                 account, whether agents save to Regular or to
+                                 the Encrypted space, and the fingerprint of the
+                                 key it seals to (it always asks Kinjot now)
+  kinjot where --forget          drop what this machine remembers about that and
+                                 follow whatever Kinjot says next
   kinjot help                    print this help (also --help, -h)
   kinjot --version               print the installed version (also -v, version)
 
 Search, recall, recent and tasks leave out notes tagged autosave; get reads one by label.
+
+When your account saves to its Encrypted space, add and an append to a full id
+are sealed on this machine before they are sent. Nothing here can read, search
+or edit such a note; append with its full id to add to it. An append to a label
+or an id prefix goes to that Regular note. --batch-id names one save on every
+try, so running the same command again stores it at most once. append's --title,
+--tags and --folder count only when the append is sealed; an append to a Regular
+note leaves its title, tags and folder alone.
 
 Environment:
   KINJOT_API_KEY   API key from the web app (Settings → Agent connections);
@@ -119,12 +135,21 @@ a repeated --id: note_id_conflict);
 2 usage or definite Inbox refusal; 3 note or Inbox item not found;
 4 unavailable for this library (including recall on a deployment with no AI provider keys:
 ai_configuration_missing), old backend, or key access; 5 append done but a history copy was
-kept despite --no-snapshot.
+kept despite --no-snapshot; 6 (add and append with --batch-id) not stored, or not known to
+be: run the same command again later, nobody has to act; 7 nothing was sent, and nothing will
+be until a person acts: update Kinjot here, choose again where agents save, or replace the key.
 `;
 
 class UsageError extends Error {}
 
-const VALUELESS_FLAGS = new Set(['--no-snapshot', '--json', '--all', '--no-cache', '--input-json']);
+const VALUELESS_FLAGS = new Set([
+  '--no-snapshot',
+  '--json',
+  '--all',
+  '--no-cache',
+  '--input-json',
+  '--forget',
+]);
 // `note_id_conflict` (a repeated `kinjot add --id`) stays out, so it exits 1:
 // `integrations/shared/capture-support.mjs#addNote` and its session capture
 // read exit 1, never 2, as a save that may have landed and read the note back.
@@ -221,6 +246,34 @@ export function terminalSafeJson(value: unknown): string {
     /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g,
     (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
+}
+
+/** `--batch-id`, or undefined without one. */
+function batchIdFlag(flags: ReadonlyMap<string, string>): string | undefined {
+  const batchId = flags.get('batch-id');
+  if (batchId !== undefined && !isUuidShapeAnyCase(batchId)) {
+    throw new UsageError('--batch-id must be a UUID in 8-4-4-4-12 hexadecimal form');
+  }
+  return batchId;
+}
+
+function tagsFlag(flags: ReadonlyMap<string, string>): string[] | undefined {
+  return flags
+    .get('tags')
+    ?.split(',')
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+/**
+ * A read command's backend. It cannot see encrypted notes, so it says so where
+ * captures go there: on stderr, which no `--json` reader parses, and before
+ * the answer, so a "note not found" follows it.
+ */
+function readingBackend(): JotBackend {
+  const { backend } = resolveBackend(process.env);
+  if (backend.savesToEncrypted()) console.error(ENCRYPTED_NOT_INCLUDED);
+  return backend;
 }
 
 async function readStdin(): Promise<string> {
@@ -328,7 +381,7 @@ async function runInit(flags: Map<string, string>, env: NodeJS.ProcessEnv): Prom
         : 'that key does not look like a Kinjot key (expected kj_live_ + 43 characters)',
     );
   }
-  const api = new NotesApi({ apiUrl, apiKey: key });
+  const api = accountApi({ apiUrl, apiKey: key }, env);
 
   process.stdout.write('Checking the key against the API… ');
   await api.listRecentNotes(1);
@@ -546,7 +599,7 @@ export async function runInitSelfHost(deps: RunSelfHostDeps = {}): Promise<void>
     );
   }
 
-  const api = new NotesApi({ apiUrl, apiKey: key });
+  const api = accountApi({ apiUrl, apiKey: key }, env);
   stdout.write('Checking the key against the API… ');
   await api.listRecentNotes(1);
   stdout.write('ok ✔\n');
@@ -599,6 +652,55 @@ function whereText(value: string): string {
     .replace(/(https?:\/\/)[^/?#]+@/gi, '$1[redacted]@');
 }
 
+const KEPT_BY_NEWER = {
+  encrypted:
+    'A newer Kinjot on this machine keeps what is remembered, and this version cannot change it. It follows the Encrypted space named there until the newer one writes again. Update this one with `npm i -g kinjot`.',
+  nothing:
+    'A newer Kinjot on this machine keeps what is remembered, and this version finds no Encrypted space there that it can read. It asks before every save. Update this one with `npm i -g kinjot`.',
+};
+
+/**
+ * Where this machine's saves go. Without a verdict there was no answer, and
+ * what is printed is what the machine remembers.
+ */
+async function printDestination(
+  remembered: Remembered,
+  verdict: Verdict | undefined,
+  keptByNewer: keyof typeof KEPT_BY_NEWER | null,
+): Promise<void> {
+  const { capture } = remembered;
+  const current = verdict === 'regular' || verdict === 'encrypted';
+  const from = current ? '' : ' (remembered)';
+  if (verdict === 'regular-once') {
+    console.log('saves:  Regular');
+  } else if (capture === null) {
+    console.log('saves:  unknown; nothing is remembered on this machine');
+  } else if (capture.space === 'regular') {
+    console.log(`saves:  Regular${from}`);
+  } else {
+    console.log(`saves:  Encrypted space${from}`);
+    console.log(`seals:  ${await keyFingerprint(capture.key)} (compare it with Settings)`);
+  }
+  if (keptByNewer) console.log(`note:   ${KEPT_BY_NEWER[keptByNewer]}`);
+  if (verdict === undefined) console.log('note:   Kinjot did not answer where this account saves.');
+  if (verdict === 'wait') console.log('note:   Kinjot is not taking saves from agents right now.');
+  if (verdict === 'update') console.log(`note:   ${CAPTURE_UPDATE}`);
+  if (verdict === 'fault') console.log(`note:   ${CAPTURE_FAULT}`);
+}
+
+/** `kinjot where --forget`: this machine follows whatever the server says next. */
+function runWhereForget(env: NodeJS.ProcessEnv): void {
+  const config = resolveConfig(env, () => loadStoredConfig(configDir(env)));
+  new FileCaptureMemory(configDir(env), config).forget();
+  console.log(
+    whereText(
+      `Forgotten for the key ${apiKeyPrefix(config.apiKey)}… at ${config.apiUrl}. ` +
+        'This machine follows whatever Kinjot says next about where its account saves. ' +
+        'If an agent with this key still refuses to save, run this once more. If that does not help, restart the agent.',
+    ),
+  );
+}
+
 /**
  * `kinjot where` — required by §5.4, because mode selection that cannot be
  * inspected gets mis-diagnosed as data loss.
@@ -635,8 +737,14 @@ export async function runWhere(env: NodeJS.ProcessEnv): Promise<void> {
     }
 
     console.log(`target: ${whereText(config.apiUrl)}`);
+    const memory = new FileCaptureMemory(configDir(env), config);
+    let verdict: Verdict | undefined;
     try {
-      const info = await new NotesApi(config).keyDetails(KEY_INFO_DEADLINE_MS);
+      const answer = await new NotesApi(config, undefined, { memory }).askWhere(
+        KEY_INFO_DEADLINE_MS,
+      );
+      const info = answer.details;
+      verdict = answer.verdict;
       console.log(`account: ${whereText(info.account ?? '').trim() || 'unavailable'}`);
       console.log(
         `key:    ${whereText(info.name ?? '').trim() || 'unavailable'}, ${ACCESS_LABELS[info.access]}`,
@@ -647,6 +755,7 @@ export async function runWhere(env: NodeJS.ProcessEnv): Promise<void> {
         error instanceof ApiError && error.status === 401 ? 'key rejected' : 'key lookup failed';
       console.log(`access: unavailable (${reason})`);
     }
+    await printDestination(memory.read(), verdict, memory.keptByNewer());
     return;
   }
 
@@ -745,7 +854,7 @@ export async function runKey(deps: RunKeyDeps = {}): Promise<void> {
     );
   }
 
-  const api = new NotesApi({ apiUrl, apiKey: key });
+  const api = accountApi({ apiUrl, apiKey: key }, env);
 
   stdout.write('Checking the key against the API… ');
   await api.listRecentNotes(1);
@@ -799,7 +908,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
       rest[0]?.startsWith('--') &&
       (rest.length === 1 ? !/^--[^\s=]+$/.test(rest[0]) : rest[1]!.startsWith('--')) &&
       !(command === 'add'
-        ? ['--body', '--tags', '--folder', '--id'].includes(rest[0])
+        ? ['--body', '--tags', '--folder', '--id', '--batch-id'].includes(rest[0])
         : [
             '--kind',
             '--detail',
@@ -836,36 +945,39 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         runUse(positional, process.env);
         return;
       case 'where':
-        rejectUnknownFlags(flags, []);
-        if (positional.length) throw new UsageError('usage: kinjot where');
-        await runWhere(process.env);
+        rejectUnknownFlags(flags, ['forget']);
+        if (positional.length) throw new UsageError('usage: kinjot where [--forget]');
+        if (flags.has('forget')) runWhereForget(process.env);
+        else await runWhere(process.env);
         return;
       case 'add': {
-        rejectUnknownFlags(flags, ['body', 'tags', 'folder', 'id']);
+        rejectUnknownFlags(flags, ['body', 'tags', 'folder', 'id', 'batch-id']);
         const title = positional[0];
         if (!title || positional.length !== 1)
           throw new UsageError(
-            'usage: kinjot add <title> [--body <text>] [--tags a,b] [--folder <name>] [--id <uuid>] (body is read from stdin when piped)',
+            'usage: kinjot add <title> [--body <text>] [--tags a,b] [--folder <name>] [--id <uuid>] [--batch-id <uuid>] (body is read from stdin when piped)',
           );
         const suppliedId = flags.get('id');
         if (suppliedId !== undefined && !isUuidShapeAnyCase(suppliedId)) {
           throw new UsageError('--id must be a UUID in 8-4-4-4-12 hexadecimal form');
         }
         const id = suppliedId?.toLowerCase();
+        const batchId = batchIdFlag(flags);
         const body = flags.get('body') ?? (process.stdin.isTTY ? '' : await readStdin());
         const api = resolveBackend(process.env).backend;
         const note = await api.saveNote({
           ...(id === undefined ? {} : { id }),
+          ...(batchId === undefined ? {} : { batchId }),
           title,
           body,
-          tags: flags
-            .get('tags')
-            ?.split(',')
-            .map((tag) => tag.trim())
-            .filter(Boolean),
+          tags: tagsFlag(flags),
           folder: flags.get('folder'),
           source: 'cli',
         });
+        if ('sealed' in note) {
+          console.log(sealedReceipt(note.id));
+          return;
+        }
         if ('recovered' in note) {
           console.log(`Jotted (id ${note.id}). Recovered after retry.`);
           return;
@@ -1061,12 +1173,13 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         return;
       }
       case 'append': {
-        rejectUnknownFlags(flags, ['text', 'no-snapshot']);
+        rejectUnknownFlags(flags, ['text', 'no-snapshot', 'batch-id', 'title', 'tags', 'folder']);
         const id = positional[0];
         if (!id || positional.length !== 1)
           throw new UsageError(
-            'usage: kinjot append <label|id-prefix|uuid> [--text <text>] [--no-snapshot]',
+            'usage: kinjot append <label|id-prefix|uuid> [--text <text>] [--no-snapshot] [--batch-id <uuid>] [--title <text>] [--tags a,b] [--folder <name>]',
           );
+        const batchId = batchIdFlag(flags);
         const text = flags.get('text') ?? (process.stdin.isTTY ? '' : await readStdin());
         const textError = appendTextUsageError(text);
         if (textError) throw new UsageError(textError);
@@ -1074,8 +1187,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           id,
           text,
           ...(flags.has('no-snapshot') ? { snapshot: false } : {}),
+          ...(batchId === undefined ? {} : { batchId }),
+          title: flags.get('title'),
+          tags: tagsFlag(flags),
+          folder: flags.get('folder'),
           source: 'cli',
         });
+        if ('sealed' in note) {
+          console.log(sealedReceipt(note.id));
+          return;
+        }
         console.log(`Appended to ${terminalSafe(noteHandle(note))} "${terminalSafe(note.title)}".`);
         if (flags.has('no-snapshot') && note.snapshot_skipped !== true) process.exitCode = 5;
         return;
@@ -1103,14 +1224,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         rejectUnknownFlags(flags, []);
         const query = positional.join(' ').trim();
         if (!query) throw new UsageError('usage: kinjot search <query>');
-        printSearch(await resolveBackend(process.env).backend.searchNotes(query), query);
+        printSearch(await readingBackend().searchNotes(query), query);
         return;
       }
       case 'recall': {
         rejectUnknownFlags(flags, []);
         const query = positional.join(' ').trim();
         if (!query) throw new UsageError('usage: kinjot recall <query>');
-        printRecall(await resolveBackend(process.env).backend.recallNotes(query), query);
+        printRecall(await readingBackend().recallNotes(query), query);
         return;
       }
       case 'get': {
@@ -1118,7 +1239,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         const id = positional[0];
         if (!id || positional.length !== 1)
           throw new UsageError('usage: kinjot get <label|id-prefix|uuid> [--json]');
-        const note = await resolveBackend(process.env).backend.getNote(id);
+        const note = await readingBackend().getNote(id);
         if (flags.has('json')) {
           console.log(terminalSafeJson(note));
           return;
@@ -1136,7 +1257,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         if (positional.length > 1) throw new UsageError('usage: kinjot recent [n]');
         const limit = positional[0] ? Number.parseInt(positional[0], 10) : 10;
         if (Number.isNaN(limit)) throw new UsageError('usage: kinjot recent [n]');
-        (await resolveBackend(process.env).backend.listRecentNotes(limit)).forEach(printHit);
+        (await readingBackend().listRecentNotes(limit)).forEach(printHit);
         return;
       }
       case 'tasks': {
@@ -1155,7 +1276,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100))
           throw new UsageError('--limit must be a whole number from 1 to 100');
         const today = localDate();
-        const result = await resolveBackend(process.env).backend.listOpenTasks({
+        const result = await readingBackend().listOpenTasks({
           folder: flags.get('folder'),
           tag: flags.get('tag'),
           due: due as 'overdue' | 'today' | 'week' | undefined,
@@ -1193,30 +1314,32 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     // (db_path, API error bodies) — the same smuggling surface as a title.
     console.error(`error: ${terminalSafe(message)}`);
     process.exitCode =
-      error instanceof UsageError || error instanceof NotifyNoteError
-        ? 2
-        : error instanceof ApiError &&
-            error.kind !== 'ai_configuration_missing' &&
-            (error.status === 401 ||
-              error.status === 429 ||
-              (error.status >= 500 && error.status <= 599))
-          ? 1
-          : error instanceof LocalUnavailableError ||
-              (error instanceof ApiError &&
-                (error.kind === 'unsupported_action' ||
-                  error.kind === 'key_access' ||
-                  error.kind === 'ai_configuration_missing'))
-            ? 4
-            : error instanceof ApiError && error.kind === 'inbox_item_not_found'
-              ? 3
-              : error instanceof ApiError &&
-                  error.kind !== undefined &&
-                  DEFINITE_INBOX_REFUSALS.has(error.kind)
-                ? 2
+      error instanceof SaveStopped
+        ? error.exitCode
+        : error instanceof UsageError || error instanceof NotifyNoteError
+          ? 2
+          : error instanceof ApiError &&
+              error.kind !== 'ai_configuration_missing' &&
+              (error.status === 401 ||
+                error.status === 429 ||
+                (error.status >= 500 && error.status <= 599))
+            ? 1
+            : error instanceof LocalUnavailableError ||
+                (error instanceof ApiError &&
+                  (error.kind === 'unsupported_action' ||
+                    error.kind === 'key_access' ||
+                    error.kind === 'ai_configuration_missing'))
+              ? 4
+              : error instanceof ApiError && error.kind === 'inbox_item_not_found'
+                ? 3
                 : error instanceof ApiError &&
-                    error.status === 404 &&
-                    error.message === 'note not found'
-                  ? 3
-                  : 1;
+                    error.kind !== undefined &&
+                    DEFINITE_INBOX_REFUSALS.has(error.kind)
+                  ? 2
+                  : error instanceof ApiError &&
+                      error.status === 404 &&
+                      error.message === 'note not found'
+                    ? 3
+                    : 1;
   }
 }
