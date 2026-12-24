@@ -55,7 +55,7 @@ export const ENCRYPTED_NOT_INCLUDED =
 
 export type Surface = 'cli' | 'mcp';
 
-/** The exit code: the capture plugins act on nothing else. */
+/** The exit code: the capture plugins act on nothing else, but for the words that `wentOutPlain` and `sendPart` in `integrations/shared/capture-support.mjs` look for. */
 export function exitCodeOf(outcome: SaveOutcome, batchIdGiven: boolean): number {
   switch (outcome) {
     case 'stored':
