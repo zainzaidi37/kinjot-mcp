@@ -8,6 +8,7 @@ import {
   sealRefusal,
   type CaptureReading,
   type EncryptedCapture,
+  type Remembered,
   type Reply,
   type SaveOutcome,
   type SealRefusal,
@@ -122,6 +123,13 @@ export interface SaveRequest<T> {
    * another process has learned that captures go to the Encrypted space.
    */
   plain(mayRepeat: () => boolean): Promise<PlainResult<T>>;
+  /**
+   * Runs before the second look and the plain send. Throws when no text may go,
+   * and answers false when that could not be asked.
+   */
+  beforePlain?(): Promise<boolean>;
+  /** Runs before a sealed send, which may be stored even when this process never hears of it. */
+  beforeSealed?(): void;
   part: PartInput;
   batchId: string;
   batchIdGiven: boolean;
@@ -139,6 +147,11 @@ interface Trip {
 type Destination = { kind: 'plain' } | { kind: 'sealed'; capture: EncryptedCapture };
 type After = 'start' | 'refusal' | 'conflict';
 type Next = Destination | { kind: 'ask'; after: After };
+
+/** Nothing remembered now stands against a plain send. */
+function sendsPlain({ mark, capture }: Remembered): boolean {
+  return !mark && capture?.space !== 'encrypted';
+}
 
 const CHANGED =
   'Where this account saves was changing while this was being sent, and it is not known to be stored.';
@@ -161,6 +174,11 @@ export class CaptureSaver {
     for (;;) {
       const to = await this.destination(next, trip);
       if (to.kind === 'plain') {
+        if (sendsPlain(memory.read()) && (await request.beforePlain?.()) === false)
+          throw later(
+            trip,
+            'Kinjot could not be asked whether this note is in Regular. Nothing was stored.',
+          );
         // The second look (§6), just before the text goes out.
         const asked = memory.read();
         if (asked.mark) throw later(trip, CHANGED);
@@ -168,10 +186,7 @@ export class CaptureSaver {
           next = { kind: 'sealed', capture: asked.capture };
           continue;
         }
-        const result = await request.plain(() => {
-          const now = memory.read();
-          return !now.mark && now.capture?.space !== 'encrypted';
-        });
+        const result = await request.plain(() => sendsPlain(memory.read()));
         if ('value' in result) {
           memory.take(asked, { reading: readCapture(result.answer), from: 'save', access: null });
           return result.value;
@@ -191,6 +206,7 @@ export class CaptureSaver {
         throw new SaveStopped('access', EDIT_NEEDS_FULL_ACCESS, batchIdGiven);
       const id = await captureId(to.capture.vaultId, batchId);
       const payload = await sealPart(to.capture, id, part, request.surface, trip);
+      request.beforeSealed?.();
       const { meaning, asked } = await this.sendSealed(to.capture, id, payload);
       switch (meaning.kind) {
         case 'stored':
@@ -208,10 +224,19 @@ export class CaptureSaver {
     }
   }
 
-  /** For something that cannot be sealed: false when the account saves to the Encrypted space. */
-  async savesToRegular(): Promise<boolean> {
+  /**
+   * For something that cannot be sealed: false when the account saves to the
+   * Encrypted space. With `askWithinMs`, a remembered Regular is not enough, and
+   * `key_info` has that long to answer.
+   */
+  async savesToRegular(askWithinMs?: number): Promise<boolean> {
     const trip: Trip = { again: 'Try again later.', batchIdGiven: false, restarted: false };
-    const { kind } = await this.destination(this.plan(), trip);
+    const planned = this.plan();
+    const next: Next =
+      planned.kind === 'plain' && askWithinMs !== undefined
+        ? { kind: 'ask', after: 'start' }
+        : planned;
+    const { kind } = await this.destination(next, trip, askWithinMs);
     const { capture, mark } = this.memory.read();
     if (mark) throw later(trip, CHANGED);
     return kind === 'plain' && capture?.space !== 'encrypted';
@@ -227,10 +252,14 @@ export class CaptureSaver {
   }
 
   /** Asks `key_info` while `next` says to: twice at most, since only one answer may be stale. */
-  private async destination(next: Next, trip: Trip): Promise<Destination> {
+  private async destination(
+    next: Next,
+    trip: Trip,
+    deadlineMs = ASK_DEADLINE_MS,
+  ): Promise<Destination> {
     while (next.kind === 'ask') {
       const asked = this.memory.read();
-      const meaning = meaningOfKeyInfo(await this.transport.send('key_info', {}, ASK_DEADLINE_MS));
+      const meaning = meaningOfKeyInfo(await this.transport.send('key_info', {}, deadlineMs));
       if (meaning.kind === 'bad-key') throw this.badKey(trip);
       if (meaning.kind === 'no-answer')
         throw later(

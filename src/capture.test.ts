@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { serveBackend } from './backend.js';
-import { captureFilePath, FileCaptureMemory } from './capture-memory.js';
+import { accountFilePath, captureFilePath, FileCaptureMemory } from './capture-memory.js';
 import { CaptureSaver, exitCodeOf } from './capture-save.js';
 import {
   meaningOfKeyInfo,
@@ -68,7 +68,7 @@ const encrypted = (since: number, vaultId = VAULT, keys: unknown[] = [entry]) =>
 const regular = (since: number, ask = false) => ({ space: 'regular', ask, since });
 
 type Body = Record<string, unknown> & { action: string };
-type Answered = { status: number; body?: unknown } | 'unreachable';
+type Answered = { status: number; body?: unknown } | 'unreachable' | 'silent';
 
 /** A server that speaks the wire, recording every request as it was sent. */
 class Wire {
@@ -77,6 +77,8 @@ class Wire {
   capture: unknown;
   /** What a plain save meets: stored, or refused with this under `capture`. */
   refuses = false;
+  /** The one note in Regular that a request may name. */
+  note: { id: string; body: string } | null = null;
   answer: Partial<Record<string, (body: Body) => Answered>> = {};
 
   readonly fetch = async (_url: unknown, init: RequestInit): Promise<Response> => {
@@ -86,6 +88,7 @@ class Wire {
     expect(body.client).toMatch(/^kinjot\//);
     const answered = (this.answer[body.action] ?? ((asked: Body) => this.usual(asked)))(body);
     if (answered === 'unreachable') throw new TypeError('fetch failed');
+    if (answered === 'silent') return new Promise(() => {});
     return new Response(JSON.stringify(answered.body ?? {}), { status: answered.status });
   };
 
@@ -115,6 +118,23 @@ class Wire {
                 note: { id: body.id, title: 'A note', created_at: 'now', updated_at: 'now' },
               },
             };
+      case 'get_note':
+      case 'edit_note': {
+        const { note } = this;
+        const named = body.short_id === 1 || note?.id.startsWith(String(body.id));
+        if (!note || !named) return { status: 404, body: { error: 'note not found' } };
+        const said = { title: 'A note', source: 'mcp', created_at: 'now', updated_at: 'now' };
+        return {
+          status: 200,
+          body: { note: { ...note, ...said, short_id: 1, folder_id: null, tags: [] } },
+        };
+      }
+      case 'inbox_mute_state':
+      case 'inbox_notify': {
+        const settings = { send_kinds: ['waiting', 'question'], key_muted: false };
+        const sent = { id: body.id, status: 'sent', repeat_count: 0, truncated: [] };
+        return { status: 200, body: { ...settings, ...sent } };
+      }
       default:
         return { status: 400, body: { error: 'unknown action' } };
     }
@@ -145,6 +165,7 @@ describe('the capture wire', () => {
     KINJOT_API_KEY: KEY,
   });
   const file = () => captureFilePath(dir, { apiUrl: API_URL, apiKey: KEY });
+  const sealedIdsFile = () => accountFilePath(dir, 'sealed', { apiUrl: API_URL, apiKey: KEY });
   const remember = (value: Partial<Remembered> & { capture: Remembered['capture'] }) =>
     writeFileSync(
       file(),
@@ -222,6 +243,7 @@ describe('the capture wire', () => {
       wire.refuses = true;
       const reset = () => {
         rmSync(file(), { force: true });
+        rmSync(sealedIdsFile(), { force: true });
         wire.sent.length = 0;
       };
 
@@ -309,6 +331,165 @@ describe('the capture wire', () => {
       expect([plainRequests(wire), wire.actions]).toEqual([[], ['key_info']]);
     },
   );
+
+  it.each(['remembered', 'forgotten'] as const)(
+    'K1: no words go out with the id of a note in the Encrypted space, its id %s here',
+    async (ids) => {
+      const tool = async (name: string, args: object) =>
+        (await tools()[name]!.handler(args, {})).content[0]!.text;
+      const requests = async (act: () => Promise<unknown>) => {
+        wire.sent.length = 0;
+        if (ids === 'forgotten') rmSync(sealedIdsFile(), { force: true });
+        const words = await act();
+        return { words, actions: wire.actions, sent: wire.sent.join('\n') };
+      };
+      wire.capture = encrypted(5);
+      wire.note = { id: '1c7e0a94-5b2d-4f60-8a13-6e9d2b7c4f58', body: 'A walrus line.' };
+      const saved = await tool('jot', { title: 'Zebra title', body: 'quokka body' });
+      const id = /id ([0-9a-f-]{36})/.exec(saved)![1]!;
+      expect(statSync(sealedIdsFile()).mode & 0o777).toBe(0o600);
+      const edit = { old_string: 'quokka body', new_string: 'narwhal', title: 'Zebra title' };
+      const append = (reference: string) =>
+        cli(['append', reference, '--text', 'quokka body', '--batch-id', BATCH]);
+      const quiet = ids === 'remembered' ? [] : ['get_note'];
+
+      const sealedOnly = async () => {
+        for (const reference of [id, id.slice(0, 8), id.toUpperCase(), id.replaceAll('-', '')]) {
+          for (const act of [
+            () => tool('get_jot', { id: reference }),
+            () => tool('edit_jot', { id: reference, ...edit }),
+            ...(reference.length === 36
+              ? []
+              : [() => tool('append_to_jot', { id: reference, text: 'quokka body' })]),
+          ]) {
+            const { words, actions, sent } = await requests(act);
+            expect([actions, words]).toEqual([quiet, expect.stringContaining('Error: ')]);
+            for (const secret of SECRETS) expect(sent).not.toContain(secret);
+          }
+        }
+        const read = await requests(() => cli(['get', id]));
+        expect([read.words, read.actions]).toEqual([expect.objectContaining({ code: 3 }), quiet]);
+      };
+      await sealedOnly();
+      const more = await requests(() => append(id));
+      expect([more.words, more.actions]).toEqual([
+        expect.objectContaining({ code: 0 }),
+        ['vault_capture'],
+      ]);
+      // Sealed too, to a note that is in Regular: one id in both spaces.
+      expect((await requests(() => append(wire.note!.id))).actions).toEqual(['vault_capture']);
+      const half = await requests(() => tool('get_jot', { id: wire.note!.id }));
+      expect([half.actions, half.words]).toEqual([
+        ['get_note'],
+        expect.stringContaining('A walrus line.'),
+      ]);
+
+      // The person switched back. The full id is no way around it.
+      wire.capture = regular(6, true);
+      remember({ capture: understood(wire.capture) });
+      await sealedOnly();
+      const back = await requests(() => append(id));
+      expect([back.words, back.actions]).toEqual([
+        expect.objectContaining({ code: 3 }),
+        ['key_info', ...quiet],
+      ]);
+      expect(back.sent).not.toContain('quokka');
+      // No question is asked for an account that has no space: here only the list stops it.
+      if (ids === 'remembered') {
+        remember({ capture: understood(regular(0)) });
+        expect((await requests(() => append(id))).actions).toEqual([]);
+        remember({ capture: understood(wire.capture) });
+      }
+      // Nothing was sent, so the same batch is safe to run again.
+      wire.answer.get_note = () => 'unreachable';
+      rmSync(sealedIdsFile(), { force: true });
+      expect((await append(id)).code).toBe(6);
+      expect(plainRequests(wire)).toEqual([]);
+      wire.answer = {};
+
+      // A note in Regular takes the words, once the server has said that it is there.
+      const { id: open } = wire.note;
+      const change = { old_string: 'walrus', new_string: 'otter' };
+      for (const reference of [open, open.slice(0, 8)]) {
+        const edited = await requests(() => tool('edit_jot', { id: reference, ...change }));
+        expect(edited.actions).toEqual(['get_note', 'edit_note']);
+        expect(edited.words).toContain('Edited A10');
+      }
+      expect((await requests(() => append(open.slice(0, 8)))).actions).toEqual([
+        'get_note',
+        'append_note',
+      ]);
+      expect((await requests(() => append(open))).actions).toEqual([
+        'key_info',
+        'get_note',
+        'append_note',
+      ]);
+
+      // A passage that Regular's note does not have may be from its sealed half, by a label too.
+      const byLabel = (args: object) => requests(() => tool('edit_jot', { id: 'A10', ...args }));
+      for (const other of [
+        await requests(() => tool('edit_jot', { id: open, ...edit })),
+        await byLabel(edit),
+      ])
+        expect([other.actions, other.sent.includes('quokka')]).toEqual([['get_note'], false]);
+      expect((await byLabel(change)).actions).toEqual(['get_note', 'edit_note']);
+      expect((await byLabel({ title: 'Otters' })).actions).toEqual(['edit_note']);
+      // An account that has no space, and a day later, when it may have one.
+      const day = 24 * HOUR;
+      // Agents that were ever sent to a space leave a `since`, with `ask` or without.
+      for (const [since, at, actions] of [
+        [0, Date.now(), ['edit_note']],
+        [0, Date.now() - day, ['get_note', 'edit_note']],
+        [6, Date.now(), ['get_note', 'edit_note']],
+      ] as const) {
+        remember({ capture: understood(regular(since)), at });
+        expect((await byLabel(change)).actions).toEqual(actions);
+      }
+    },
+  );
+
+  it('K1: a waiting notice quotes no reply unless saves go to Regular', async () => {
+    const notify = async (kind: string) => {
+      wire.sent.length = 0;
+      await cli([
+        ...['notify', 'Zebra title', '--detail', 'quokka body', '--kind', kind],
+        ...['--session', 's1', '--cwd', dir],
+      ]);
+      const sent = wire.sent.map((text) => JSON.parse(text) as Body);
+      const { title, detail } = sent.find(({ action }) => action === 'inbox_notify')!;
+      const asked = wire.actions.filter((action) => !action.startsWith('inbox_'));
+      return { title, detail, asked, quoted: plainRequests(wire).length };
+    };
+    const silent = { title: 'Waiting for your reply', detail: undefined, quoted: 0 };
+    const written = { title: 'Zebra title', detail: 'quokka body', quoted: 1 };
+
+    // Nothing remembered, and no answer: it cannot be decided.
+    wire.answer.key_info = () => 'unreachable';
+    expect(await notify('waiting')).toEqual({ ...silent, asked: ['key_info'] });
+    delete wire.answer.key_info;
+    wire.capture = { space: 'wait' };
+    expect(await notify('waiting')).toEqual({ ...silent, asked: ['key_info'] });
+    wire.capture = encrypted(5);
+    expect(await notify('waiting')).toEqual({ ...silent, asked: ['key_info'] });
+    expect(await notify('waiting')).toEqual({ ...silent, asked: [] });
+    // Somebody wrote this one on purpose.
+    expect(await notify('question')).toEqual({ ...written, asked: [] });
+
+    // A good Regular from before the switch.
+    remember({ capture: understood(regular(0)) });
+    expect(await notify('waiting')).toEqual({ ...silent, asked: ['key_info'] });
+
+    wire.capture = regular(6);
+    expect(await notify('waiting')).toEqual({ ...silent, asked: [] });
+    remember({ capture: understood(regular(6)) });
+    expect(await notify('waiting')).toEqual({ ...written, asked: ['key_info'] });
+
+    // The plugin ends the command after 4 s: a slow answer costs the words, not the notice.
+    wire.answer.key_info = () => 'silent';
+    const started = performance.now();
+    expect(await notify('waiting')).toEqual({ ...silent, asked: ['key_info'] });
+    expect(performance.now() - started).toBeLessThan(3_000);
+  });
 
   it('K2: a capture is missing, not understood, "wait" or understood, and nothing else', () => {
     const later = { id: 'k2', format: 2, public_key: { kty: 'AKP' } };
@@ -795,6 +976,19 @@ describe('the capture wire', () => {
     const given = /--batch-id ([0-9a-f-]{36})/.exec(unnamed.words)![1]!;
     await cli([...add, '--batch-id', given]);
     expect(new Set(ids()).size).toBe(1);
+
+    // Not stored, and then the person switched back: the same command is a plain save. It is
+    // stored with no answer, and the plugin has to find it by its id.
+    wire.answer.vault_capture = () => ({ status: 429 });
+    const again = ['add', 'Zebra title', '--id', NOTE, '--batch-id', given];
+    expect((await cli(again)).code).toBe(6);
+    remember({ capture: understood(regular(6)) });
+    wire.answer.save_note = () => 'unreachable';
+    expect((await cli(again)).code).toBe(1);
+    wire.note = { id: NOTE, body: '' };
+    expect((await cli(['get', NOTE])).code).toBe(0);
+    remember({ capture: understood(encrypted(5)) });
+    wire.answer = { vault_capture: () => ({ status: 502 }) };
 
     // The MCP server keeps it for ten minutes, for the same tool and arguments.
     vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });

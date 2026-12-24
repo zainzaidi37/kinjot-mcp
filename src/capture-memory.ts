@@ -70,12 +70,16 @@ function fromFile(text: string | null): Remembered {
 }
 
 /** One file for each API address and key. The name is a hash, and no secret is inside. */
-export function captureFilePath(dir: string, config: Config): string {
+export function accountFilePath(dir: string, kind: 'capture' | 'sealed', config: Config): string {
   const hash = createHash('sha256')
     .update(`${config.apiUrl}\0${config.apiKey}`)
     .digest('hex')
     .slice(0, 32);
-  return join(dir, `capture-${hash}.json`);
+  return join(dir, `${kind}-${hash}.json`);
+}
+
+export function captureFilePath(dir: string, config: Config): string {
+  return accountFilePath(dir, 'capture', config);
 }
 
 /** An answer that was taken and could not be written. */

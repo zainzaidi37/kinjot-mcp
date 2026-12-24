@@ -145,7 +145,10 @@ save to the Encrypted space, `add`, `jot` and an `append` to a full ID are
 sealed on this machine before they are sent, and nothing here can read, search or
 edit them afterwards. Add to such a note with the full ID from its reply. An
 `append` to a label or an ID prefix, and every edit, go to that Regular note.
-Image uploads are refused.
+When you name a note by its ID, Kinjot first asks whether it is in Regular, and
+sends none of your text if it is not. An edit whose passage is not in the Regular
+note is not sent either. Image uploads are refused. A `waiting`
+notice says only "Waiting for your reply".
 
 `append` also takes `--title`, `--tags` and `--folder`. They count only when the
 append is sealed. An append to a Regular note leaves its title, tags and folder
@@ -154,7 +157,8 @@ as they are.
 `kinjot where` asks Kinjot and prints where saves go and the fingerprint of the
 key they are sealed to, which you can compare with Settings. This machine
 remembers the answer in its config folder, without the API key or any text.
-`kinjot where --forget` drops it.
+`kinjot where --forget` drops it. A second file there lists the IDs of the last
+500 notes it created sealed, so that it can answer for them without asking Kinjot.
 
 ### More about the commands
 

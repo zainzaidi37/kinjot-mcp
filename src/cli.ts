@@ -2,6 +2,7 @@ import {
   ApiError,
   KEY_INFO_DEADLINE_MS,
   NotesApi,
+  NotInRegularError,
   OPEN_TASK_DUE_FILTERS,
   formatOpenTasks,
   inboxContextMetadata,
@@ -1336,9 +1337,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
                     error.kind !== undefined &&
                     DEFINITE_INBOX_REFUSALS.has(error.kind)
                   ? 2
-                  : error instanceof ApiError &&
-                      error.status === 404 &&
-                      error.message === 'note not found'
+                  : error instanceof NotInRegularError ||
+                      (error instanceof ApiError &&
+                        error.status === 404 &&
+                        error.message === 'note not found')
                     ? 3
                     : 1;
   }

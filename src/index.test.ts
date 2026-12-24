@@ -278,14 +278,13 @@ describe('buildServer', () => {
         note: { id: 'n1', short_id: 1, title: 'Updated notes', updated_at: 'now' },
       }),
     );
-    const server = buildServer(
-      new NotesApi(
-        { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
-        fetchMock as unknown as typeof fetch,
-      ),
-      '0.0.0-test',
-      { repoTag: null },
+    const api = new NotesApi(
+      { apiUrl: 'https://api.example', apiKey: GOOD_KEY },
+      regularServer(fetchMock),
     );
+    // As `serveStdio` does at startup: this account has no Encrypted space.
+    await api.keyInfo();
+    const server = buildServer(api, '0.0.0-test', { repoTag: null });
     await registeredTools(server).edit_jot!.handler(
       {
         id: 'A10',

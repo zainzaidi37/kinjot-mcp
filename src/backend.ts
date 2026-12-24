@@ -5,6 +5,7 @@
 
 import { NotesApi } from './api.js';
 import { FileCaptureMemory } from './capture-memory.js';
+import { FileSealedIds } from './sealed-ids.js';
 import type { SealedSave } from './capture-save.js';
 import type {
   AppendNoteInput,
@@ -199,13 +200,14 @@ export function serveBackend(
   };
 }
 
-/** The API client of an account, with what this machine remembers about where its saves go. */
+/** The API client of an account, with what this machine remembers of where its saves go and what it sealed. */
 export function accountApi(
   config: Config,
   env: Record<string, string | undefined> = process.env,
 ): NotesApi {
   return new NotesApi(config, undefined, {
     memory: new FileCaptureMemory(configDir(env), config),
+    sealedIds: new FileSealedIds(configDir(env), config),
   });
 }
 

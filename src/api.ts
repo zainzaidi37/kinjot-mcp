@@ -4,7 +4,9 @@ import { wireSchemas } from './wire.js';
 import { DEFAULT_API_URL, type Config } from './config.js';
 import { ProcessCaptureMemory, type CaptureMemory } from './capture-memory.js';
 import { CaptureSaver, type PlainResult, type SealedSave, type Surface } from './capture-save.js';
+import { SealedIds } from './sealed-ids.js';
 import {
+  planFrom,
   readCapture,
   SEAL_FORMATS,
   sealedCaptureRequired,
@@ -306,7 +308,28 @@ export class ApiError extends Error {
   }
 }
 
-function isUncertainSave(error: unknown): boolean {
+/** The note is not one that a request with readable text may name. */
+export class NotInRegularError extends ApiError {
+  constructor(message: string) {
+    super(404, message);
+  }
+}
+
+const NOTE_NOT_FOUND = 'note not found';
+
+const SEALED_HERE =
+  'This machine sealed that note for the Encrypted space. Agents cannot read or edit it there, only add to it with its full id while they save there.';
+
+const NOT_IN_REGULAR =
+  'No note with that id is in Regular, so none of the text was sent. Agents cannot read or edit a note in the Encrypted space, only add to it with its full id while they save there.';
+
+const NO_EXACT_MATCH =
+  'Re-read the note with get_jot and choose an anchor that matches exactly, including whitespace and line endings, and occurs exactly once.';
+
+const WAITING_TITLE = 'Waiting for your reply';
+
+/** No answer, or none that can be read. */
+function isUncertain(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false;
   const { status } = error;
   // `NotesApi` rejects a 2xx when the success reply is unreadable or invalid.
@@ -316,13 +339,19 @@ function isUncertainSave(error: unknown): boolean {
 export class NotesApi {
   private readonly memory: CaptureMemory;
   private readonly saver: CaptureSaver;
+  private readonly sealedIds: SealedIds;
 
   constructor(
     private readonly config: Config,
     private readonly fetchImpl: typeof fetch = fetch,
-    private readonly options: { deadlineMs?: number; memory?: CaptureMemory } = {},
+    private readonly options: {
+      deadlineMs?: number;
+      memory?: CaptureMemory;
+      sealedIds?: SealedIds;
+    } = {},
   ) {
     this.memory = options.memory ?? new ProcessCaptureMemory();
+    this.sealedIds = options.sealedIds ?? new SealedIds();
     this.saver = new CaptureSaver(this.memory, {
       send: async (action, params, deadlineMs) => {
         try {
@@ -417,6 +446,15 @@ export class NotesApi {
   }
 
   async inboxNotify(input: InboxNotifyInput): Promise<InboxNotifyResult> {
+    // A `waiting` notice quotes the agent's reply, which may just have been sealed. The
+    // server takes it wherever the account saves, so no refusal corrects an old Regular.
+    // `integrations/claude-code/plugins/kinjot/scripts/waiting.mjs` ends the whole
+    // command after 4 s, so a slow answer costs the words and not the notice.
+    if (
+      input.kind === 'waiting' &&
+      !(await this.saver.savesToRegular(KEY_INFO_DEADLINE_MS).catch(() => false))
+    )
+      input = { ...input, title: WAITING_TITLE, detail: undefined };
     try {
       return await this.call('inbox_notify', wireSchemas.inbox_notify, {
         id: input.id ?? crypto.randomUUID(),
@@ -490,6 +528,9 @@ export class NotesApi {
       source: surface,
     };
     const send = async (deadlineMs?: number): Promise<PlainResult<SavedNote>> => {
+      // An earlier try may have been sealed under this id. This one may land in
+      // Regular with no answer, and the caller then has to find it there.
+      this.sealedIds.delete(params.id);
       const reply = await this.request('save_note', params, deadlineMs, suppliedId === undefined);
       const refused = sealedCaptureRequired(reply);
       if (refused) return { refused };
@@ -519,7 +560,7 @@ export class NotesApi {
         // An id drawn at random for this batch is taken only by this batch.
         const landed = input.batchId === undefined ? null : recovered(error);
         if (landed) return landed;
-        if (!isUncertainSave(error)) throw error;
+        if (!isUncertain(error)) throw error;
       }
       try {
         if (mayRepeat()) {
@@ -542,6 +583,7 @@ export class NotesApi {
     };
     return this.saver.save({
       plain,
+      beforeSealed: () => this.sealedIds.add(params.id),
       part: {
         op: 'create',
         noteId: params.id,
@@ -593,6 +635,8 @@ export class NotesApi {
 
   async getNote(input: string): Promise<FullNote> {
     const shortId = parseNoteLabel(input.trim());
+    if (shortId === null && this.sealedIds.includes(input))
+      throw new NotInRegularError(SEALED_HERE);
     try {
       const result = await this.call(
         'get_note',
@@ -612,11 +656,48 @@ export class NotesApi {
     }
   }
 
+  /**
+   * The note, when the server says that it is in Regular. The id of a note in the
+   * Encrypted space looks like any other and the server refuses it only after it
+   * has read the request, so this asks with the reference alone and throws on a no
+   * (`docs/contracts/encrypted-space-capture.md` §3).
+   */
+  private async inRegular(id: string): Promise<FullNote> {
+    try {
+      return await this.getNote(id);
+    } catch (error) {
+      const absent =
+        error instanceof ApiError && error.status === 404 && error.message === NOTE_NOT_FOUND;
+      throw absent && this.mayHaveSpace() ? new NotInRegularError(NOT_IN_REGULAR) : error;
+    }
+  }
+
+  /**
+   * False while a good Regular is remembered (`planFrom`) that is the answer for an
+   * account with no Encrypted space: `ask` is set for one that has it, and `since`
+   * once its agents were ever sent there
+   * (`docs/contracts/encrypted-space-capture.md` §1).
+   */
+  private mayHaveSpace(): boolean {
+    const remembered = this.memory.read();
+    return planFrom(remembered, Date.now()) !== 'plain' || (remembered.capture?.since ?? 0) > 0;
+  }
+
   async editNote(input: EditNoteInput): Promise<EditedNote & { aiExcluded: boolean }> {
     const shortId = parseNoteLabel(input.id.trim());
     const reference = shortId === null ? { id: input.id } : { short_id: shortId };
     const vocabulary =
       input.vocabularyOwner === this.vocabularyOwner() ? input.vocabulary : undefined;
+    // A label names a note that is in Regular. But a sealed append to its id
+    // continues it in the Encrypted space, and the passage may be from there.
+    const note =
+      shortId === null
+        ? await this.inRegular(input.id)
+        : input.old_string !== undefined && this.mayHaveSpace()
+          ? await this.getNote(input.id)
+          : null;
+    if (note && input.old_string !== undefined && !note.body.includes(input.old_string))
+      throw new ApiError(409, NO_EXACT_MATCH);
     try {
       const result = await this.call('edit_note', wireSchemas.edit_note, {
         ...reference,
@@ -660,8 +741,9 @@ export class NotesApi {
         throw this.agentEditError(error);
       }
     };
-    // A label or an id prefix names a Regular note, so it goes there.
+    // A label names a Regular note, and a prefix has to, so it goes there.
     if (!isUuidShapeAnyCase(reference)) {
+      if (shortId === null) await this.inRegular(input.id);
       const asked = this.memory.read();
       const result = await plain();
       if ('refused' in result) {
@@ -681,6 +763,18 @@ export class NotesApi {
     }
     return this.saver.save({
       plain,
+      beforePlain: async () => {
+        // Session autosave sends every turn here, so an account that never had an
+        // Encrypted space is not asked.
+        if (!this.mayHaveSpace() && !this.sealedIds.includes(reference)) return true;
+        try {
+          await this.inRegular(reference);
+          return true;
+        } catch (error) {
+          if (isUncertain(error)) return false;
+          throw error;
+        }
+      },
       part: {
         op: 'append',
         noteId: reference.toLowerCase(),
@@ -706,10 +800,7 @@ export class NotesApi {
       );
     }
     if (error.status === 409 && error.message.includes('old_string must match exactly')) {
-      return new ApiError(
-        409,
-        'Re-read the note with get_jot and choose an anchor that matches exactly, including whitespace and line endings, and occurs exactly once.',
-      );
+      return new ApiError(409, NO_EXACT_MATCH);
     }
     if (error.status === 409 && error.message.includes('old_string occurs more than once')) {
       return new ApiError(

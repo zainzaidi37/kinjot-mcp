@@ -97,6 +97,19 @@ it.each(['account key', 'account endpoint', 'account to local', 'local replaceme
         body,
       });
       if (body.action === 'key_info') return Response.json({ access: 'full' });
+      if (body.action === 'get_note')
+        return Response.json({
+          note: {
+            id: body.id,
+            title: 'A note',
+            body: 'synthetic fixture body',
+            folder_id: null,
+            source: 'mcp',
+            created_at: '2026-10-26T00:00:00Z',
+            updated_at: '2026-10-26T00:00:00Z',
+            tags: [],
+          },
+        });
       if (body.action === 'edit_note')
         return Response.json({
           note: { id: body.id, title: body.title, updated_at: '2026-10-26T00:00:00Z' },
