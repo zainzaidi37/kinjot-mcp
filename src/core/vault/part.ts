@@ -18,6 +18,13 @@ export const VAULT_PAYLOAD_MAX_CHARS = 4_194_304;
 export const VAULT_PART_OPS = ['create', 'append'] as const;
 /** The cap on a part's `source`, a label a device only shows. */
 export const VAULT_PART_SOURCE_MAX_CHARS = 64;
+/**
+ * How many of a part's `tags` a device files (`VaultFiling` in
+ * `apps/web/src/data/vault/vault-filing.ts`): the first ones.
+ * {@link VaultCapturePartSchema} has no such limit, since a part over it would
+ * then not open at all.
+ */
+export const VAULT_PART_MAX_TAGS = 10;
 
 /**
  * A sealed capture part (§6, "What is sealed"). `source` is an open string,
